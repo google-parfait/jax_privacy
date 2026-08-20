@@ -699,12 +699,23 @@ def _create_fit_fn_with_validation(
         train_size=validated_train_size,
     )
 
-    performed_optimizer_steps = (
+    gradient_accumulation_steps = (
+        self._dp_params.gradient_accumulation_steps  # pylint: disable=protected-access
+    )
+    # `_optimizer_steps` counts the number of micro-batches processed so far.
+    # Each optimizer update consumes `gradient_accumulation_steps` micro-batches
+    # so the number of performed optimizer updates is obtained by dividing it by
+    # `gradient_accumulation_steps`.
+    performed_micro_steps = (
         _get_non_trainable_weight('_optimizer_steps', self).numpy().item()
+    )
+    performed_optimizer_steps = (
+        performed_micro_steps // gradient_accumulation_steps
     )
     optimizer_steps_to_perform = _calculate_optimizer_steps_to_perform_in_fit(
         self._dp_params.train_size,  # pylint: disable=protected-access
         batch_size,
+        gradient_accumulation_steps,
         epochs,
         initial_epoch,
         steps_per_epoch,
@@ -1092,16 +1103,25 @@ def _get_non_trainable_weight(
 def _calculate_optimizer_steps_to_perform_in_fit(
     train_size: int,
     batch_size: int,
+    gradient_accumulation_steps: int,
     epochs: int,
     initial_epoch: int,
     steps_per_epoch: int,
 ) -> int:
-  """Returns the number of optimizer steps that will be performed by fit."""
+  """Returns the number of optimizer steps that will be performed by fit.
+
+  ``steps_per_epoch`` counts micro-batches (each step performs one forward and
+  backward pass on a physical batch), while the optimizer only performs one
+  update every ``gradient_accumulation_steps`` micro-batches. The number of
+  optimizer updates is therefore obtained by dividing the total number of
+  micro-batches by ``gradient_accumulation_steps``.
+  """
   epochs_to_perform = epochs - initial_epoch
   steps_per_epoch = steps_per_epoch or _get_default_steps_per_epoch(
       train_size, batch_size
   )
-  return steps_per_epoch * epochs_to_perform
+  micro_batches = steps_per_epoch * epochs_to_perform
+  return micro_batches // gradient_accumulation_steps
 
 
 def _get_default_steps_per_epoch(train_size: int, batch_size: int) -> int:

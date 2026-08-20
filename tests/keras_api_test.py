@@ -594,6 +594,117 @@ class KerasApiTest(parameterized.TestCase):
       # cannot be performed because 16 + 7 * 2 = 30 > 28
       model.fit(x, y, epochs=7, batch_size=batch_size)  # pylint: disable=not-callable
 
+  def test_calculate_optimizer_steps_to_perform_in_fit(self):
+    # steps_per_epoch counts micro-batches, so the number of optimizer updates
+    # is the number of micro-batches divided by gradient_accumulation_steps.
+    calculate = keras_api._calculate_optimizer_steps_to_perform_in_fit
+
+    # No gradient accumulation: micro-batches == optimizer updates.
+    self.assertEqual(
+        calculate(
+            train_size=200,
+            batch_size=100,
+            gradient_accumulation_steps=1,
+            epochs=2,
+            initial_epoch=0,
+            steps_per_epoch=None,
+        ),
+        4,  # 2 micro-batches per epoch * 2 epochs.
+    )
+    # 4 micro-batches per epoch, 2 epochs, 2 gradient accumulation steps.
+    self.assertEqual(
+        calculate(
+            train_size=400,
+            batch_size=100,
+            gradient_accumulation_steps=2,
+            epochs=2,
+            initial_epoch=0,
+            steps_per_epoch=None,
+        ),
+        4,  # (4 micro-batches per epoch * 2 epochs) // 2.
+    )
+    # Non-divisible micro-batches are floored:
+    # 5 micro-batches per epoch, 2 epochs, 4 gradient accumulation steps.
+    self.assertEqual(
+        calculate(
+            train_size=500,
+            batch_size=100,
+            gradient_accumulation_steps=4,
+            epochs=2,
+            initial_epoch=0,
+            steps_per_epoch=None,
+        ),
+        2,  # (5 * 2) // 4.
+    )
+    # An explicit steps_per_epoch is also counted in micro-batches.
+    self.assertEqual(
+        calculate(
+            train_size=1000,
+            batch_size=100,
+            gradient_accumulation_steps=3,
+            epochs=2,
+            initial_epoch=0,
+            steps_per_epoch=7,
+        ),
+        (7 * 2) // 3,
+    )
+    # initial_epoch is respected.
+    self.assertEqual(
+        calculate(
+            train_size=400,
+            batch_size=100,
+            gradient_accumulation_steps=2,
+            epochs=4,
+            initial_epoch=2,
+            steps_per_epoch=None,
+        ),
+        (4 * (4 - 2)) // 2,
+    )
+
+  def test_fit_budget_counts_optimizer_updates_with_gradient_accumulation(self):
+    # Each optimizer update consumes `gradient_accumulation_steps` micro-batches
+    # so the budget guard must compare the number of optimizer updates (not
+    # micro-batches) against `train_steps`. With 2000 examples, a batch size of
+    # 50 and 4 gradient accumulation steps, each epoch performs
+    # 2000 / 50 = 40 micro-batches = 10 optimizer updates. `train_steps = 20`
+    # therefore allows exactly 2 epochs.
+    train_size = 2000
+    batch_size = 50
+    gradient_accumulation_steps = 4
+    train_steps = 20  # optimizer updates: allows 2 epochs = 2 * 10 updates.
+    x, y = np.random.uniform(0, 1, (train_size, 4)), np.random.uniform(
+        0, 1, train_size
+    )
+    model = keras.Sequential([keras.Input(shape=(4,)), keras.layers.Dense(1)])
+    dp_params = keras_api.DPKerasConfig(
+        epsilon=1.1,
+        delta=1e-5,
+        clipping_norm=1.0,
+        batch_size=batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
+        train_steps=train_steps,
+        train_size=train_size,
+        noise_multiplier=10.0,
+        seed=0,
+    )
+    model = keras_api.make_private(model, dp_params)
+    model.compile(
+        loss="mse",
+        optimizer=keras.optimizers.Adam(
+            gradient_accumulation_steps=gradient_accumulation_steps
+        ),
+    )
+
+    # optimizer updates per epoch = (2000 / 50) / 4 = 10
+    model.fit(x, y, batch_size=batch_size, epochs=1)  # 10 <= 20  # pylint: disable=not-callable
+    model.fit(x, y, batch_size=batch_size, epochs=1)  # 10 + 10 <= 20  # pylint: disable=not-callable
+    with self.assertRaisesRegex(
+        RuntimeError,
+        "you will run out of privacy budget",
+    ):
+      # cannot be performed because 20 + 10 = 30 > 20 optimizer updates.
+      model.fit(x, y, batch_size=batch_size, epochs=1)  # pylint: disable=not-callable
+
   def test_fit_with_missing_args(self):
     # Arrange.
     train_size = 64

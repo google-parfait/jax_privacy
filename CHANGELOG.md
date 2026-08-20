@@ -26,6 +26,10 @@ The format is based on https://keepachangelog.com/en/1.1.0/
     sensitivity is always `1.0` / `l2_clip_norm` with guidance to use
     ``.sensitivity()`` / ``.l2_norm_bound``, matching `clipped_grad`. The old
     text ignored ``normalize_by`` and per-layer clipping. Added contract tests.
+-   **Keras `fit()` budget check with gradient accumulation**: Fixed the
+    privacy-budget guard in `keras_api` to count optimizer updates instead of
+    micro-batches, so `train_steps` is now consistent with the privacy
+    accountant when `gradient_accumulation_steps > 1`.
 
 ## [2.2.0] - 2026-06-15
 
