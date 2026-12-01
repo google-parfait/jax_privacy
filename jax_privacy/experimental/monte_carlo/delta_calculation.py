@@ -14,8 +14,9 @@
 
 """Utilities for calculating deltas in Monte Carlo accounting."""
 
+from collections.abc import Callable, Iterable, Sequence
 import dataclasses
-from typing import Sequence
+import itertools
 
 import dp_accounting
 import numpy as np
@@ -457,15 +458,88 @@ def delta_from_epsilon_and_samples(
   return float(np.average(estimands, weights=samples.counts))
 
 
+def _resolve_base_delta(
+    delta: float,
+    base_delta: float | None,
+    positive_samples: Iterable[PrivacyLossSamples],
+    negative_samples: Iterable[PrivacyLossSamples | None] | None,
+) -> tuple[float, Callable[[PrivacyLossSamples], None] | None]:
+  """Resolves an optional base_delta to a float and a lazy sample validator.
+
+  When ``base_delta`` is ``None`` (allowed for ``Sequence`` inputs), computes it
+  eagerly from all samples; otherwise validates the caller-supplied
+  ``base_delta``.
+
+  Args:
+    delta: Target delta parameter of the DP guarantee.
+    base_delta: Optional verification threshold in ``(0, delta)``.
+    positive_samples: Positive-case privacy loss samples.
+    negative_samples: Optional negative-case privacy loss samples.
+
+  Returns:
+    ``(resolved_base_delta, validate_sample)``, where ``resolved_base_delta``
+    is the computed or validated threshold and ``validate_sample`` is a
+    per-sample validator for non-``Sequence`` iterables (or ``None`` for
+    ``Sequence`` inputs).
+  """
+  if isinstance(positive_samples, Sequence) and (
+      negative_samples is None or isinstance(negative_samples, Sequence)
+  ):
+    # Eager path (Sequences): all sample counts and support bounds are known up
+    # front, so compute or validate base_delta once across the full sweep; no
+    # per-sample validator is needed during iteration.
+    all_samples = [
+        s
+        for s in itertools.chain(positive_samples, negative_samples or ())
+        if s is not None
+    ]
+    counts = [s.num_samples for s in all_samples]
+    bounds = [s.support_bound for s in all_samples]
+    if base_delta is None:
+      # TODO: Support a per-hyperparameter base_delta.
+      return get_base_delta(counts, delta, bounds), None
+    if get_overall_delta(counts, base_delta, bounds) > delta:
+      raise ValueError(
+          f'base_delta={base_delta} is too large to achieve target'
+          f' delta={delta} for the given samples.'
+      )
+    return base_delta, None
+
+  # Lazy path (non-Sequence iterables): unconsumed samples cannot be inspected
+  # up front, so require an explicit base_delta and validate each distinct
+  # (num_samples, support_bound) jointly with all previously seen specs as
+  # samples are yielded.
+  if base_delta is None:
+    raise ValueError(
+        'base_delta must be provided when positive_samples or'
+        ' negative_samples is not a Sequence.'
+    )
+  seen_specs: set[tuple[float, float]] = set()
+
+  def _validate_sample(sample: PrivacyLossSamples) -> None:
+    spec = (float(sample.num_samples), float(sample.support_bound))
+    if spec not in seen_specs:
+      seen_specs.add(spec)
+      counts, bounds = zip(*seen_specs)
+      if get_overall_delta(counts, base_delta, bounds) > delta:
+        raise ValueError(
+            f'base_delta={base_delta} is too large to achieve target'
+            f' delta={delta} for the given samples.'
+        )
+
+  return base_delta, _validate_sample
+
+
 def perform_calibration_from_samples(
     epsilon: float,
     delta: float,
     *,
-    positive_samples: Sequence[PrivacyLossSamples],
-    negative_samples: Sequence[PrivacyLossSamples | None] | None = None,
+    positive_samples: Iterable[PrivacyLossSamples],
+    negative_samples: Iterable[PrivacyLossSamples | None] | None = None,
     other_event: (
-        DpEventOrAccountant | Sequence[DpEventOrAccountant] | None
+        DpEventOrAccountant | Iterable[DpEventOrAccountant] | None
     ) = None,
+    base_delta: float | None = None,
 ) -> tuple[bool, int | float]:
   r"""Perform calibration to find highest-utility parameter for DP target.
 
@@ -478,6 +552,14 @@ def perform_calibration_from_samples(
   iterations in DP-SGD) we can use and still report end-to-end
   (epsilon, delta)-DP using Monte Carlo verification.
 
+  The sample inputs can be passed as lazy iterators (such as generator
+  expressions) so samples are generated on the fly and iteration stops at the
+  first hyperparameter value that fails verification without materializing the
+  remaining values. ``positive_samples``, ``negative_samples`` (when not
+  ``None``), and ``other_event`` (when an iterable) must have the same length
+  (verified upfront for sequences, and when iteration finishes for lazy
+  iterators).
+
   We assume that the samples are ordered from highest to lowest privacy of the
   hyperparameters, i.e. lowest to highest delta at a fixed epsilon
   (or vice-versa), even though the privacy parameters may not be explicitly
@@ -486,21 +568,32 @@ def perform_calibration_from_samples(
   even if we may not know the exact (epsilon, delta)-DP guarantee for each noise
   multiplier.
 
-  If different numbers of samples were used for each hyperparameter, this method
-  conservatively uses the minimum number of samples across all values of the
-  hyperparameter for computing tail bounds. Likewise, if different support
-  bounds apply to different hyperparameters, the maximum is used.
+  When ``positive_samples`` and ``negative_samples`` are sequences, tail bounds
+  are computed (when ``base_delta`` is ``None``) or validated (when
+  ``base_delta`` is provided) eagerly across every entry in the sweep. When
+  either is a non-``Sequence`` iterable, ``base_delta`` must be provided
+  explicitly because this method cannot inspect unconsumed future elements
+  without exhausting the iterator; the caller is responsible for ensuring that
+  :func:`get_overall_delta` over the full sweep (including unconsumed entries)
+  is at most ``delta``, e.g., via :func:`minimum_samples_per_verification` or
+  :func:`get_base_delta`, although this method will still raise an error if an
+  inconsistency is detected during lazy evaluation.
 
-  Example Usage (calibrating a Gaussian mechanism):
+  Example Usage (calibrating a Gaussian mechanism lazily):
     >>> epsilon, delta = 4.0, 1e-3
+    >>> num_samples = 1_000_000
     >>> nm_sweep = [2.0, 1.0, 0.5]
-    >>> positive_samples = []
-    >>> for nm in nm_sweep:
-    ...   positive_samples.append(PrivacyLossSamples(
-    ...     np.random.normal(loc=0.5 / nm ** 2, size=1_000_000)
-    ...   ))
+    >>> positive_samples = (
+    ...   PrivacyLossSamples(
+    ...     np.random.normal(loc=0.5 / nm ** 2, size=num_samples)
+    ...   )
+    ...   for nm in nm_sweep
+    ... )
     >>> passes_verification, best_nm_index = perform_calibration_from_samples(
-    ...   epsilon, delta, positive_samples=positive_samples
+    ...   epsilon,
+    ...   delta,
+    ...   positive_samples=positive_samples,
+    ...   base_delta=get_base_delta(num_samples, delta),
     ... )
     >>> if passes_verification:
     ...   print(nm_sweep[best_nm_index])
@@ -510,37 +603,41 @@ def perform_calibration_from_samples(
     epsilon: The epsilon parameter of the target DP guarantee.
     delta: The delta parameter of the target DP guarantee.
     positive_samples: Privacy loss samples from the positive case, one
-      :class:`PrivacyLossSamples` for each hyperparameter value.
+      :class:`PrivacyLossSamples` for each hyperparameter value. May be a lazy
+      iterable or iterator.
     negative_samples: Optional privacy loss samples from the negative case, one
-      for each hyperparameter value. If None, this means we assume the positive
-      case has a worse DP guarantee than the negative case, so we only need to
-      do accounting for the positive case. Individual entries may also be None,
-      meaning the negative case is known (e.g. from an analytic bound) to have
-      delta at most the base delta that the positive case is verified against,
-      see :func:`get_base_delta`, so only the positive case is checked for it.
-    other_event: Optional DpEvent or PLDAccountant or sequence thereof. For
-      simplicity we don't accept Sequence[DpEvent], the ComposedDpEvent can be
-      used instead. For brevity, we below refer to other_event as if it is a
-      DpEvent, but if an accountant is passed the below logic is equivalent by
-      substituting in the event represented by the accountant.  - If other_event
-      is None, we are just calibrating the single event corresponding to the
-      sequence of privacy loss samples. - If other_event is a single DpEvent, we
-      are calibrating the composition of the mechanism whose privacy loss
-      samples we computed and other_event, and are assuming other_event is fixed
-      with respect to the parameter we are calibrating. - If other_event is a
-      list of other_event objects, it must have the same length as
-      positive_samples, i.e. one event for each hyperparameter value. In this
-      case, we are again calibrating the composition of the mechanism whose
-      privacy loss samples we computed, and other_event, but now we are assuming
-      other_event is defined as a function of the parameter we are calibrating
-      (and other_event[i] corresponds to the i-th hyperparameter value). For
-      example, suppose we are calibrating sigma in {sigma_1, sigma_2} for the
-      composition of a mechanism M(sigma) with a Gaussian mechanism with noise
-      multiplier sigma. Then we should have ``positive_samples = [samples_1,
-      samples_2]``, where ``samples_i`` is the privacy loss samples for
-      M(sigma_i) (and ``samples_1`` is independent of ``samples_2``), and
-      other_event is ``[GaussianDpEvent(sigma_1), GaussianDpEvent(sigma_2)]``.
+      for each hyperparameter value. If ``None``, this means we assume the
+      positive case has a worse DP guarantee than the negative case, so we only
+      need to do accounting for the positive case. Individual entries may also
+      be ``None``, meaning the negative case is known (e.g. from an analytic
+      bound) to have delta at most the base delta that the positive case is
+      verified against, see :func:`get_base_delta`, so only the positive case is
+      checked for it.
+    other_event: Optional ``DpEvent`` or ``PLDAccountant`` or iterable thereof.
+      To compose multiple events for a single hyperparameter value, use
+      ``ComposedDpEvent``. For brevity, we below refer to ``other_event`` as if
+      it is a ``DpEvent``, though passing an accountant is equivalent:
+
+      - If ``other_event`` is ``None``, we calibrate the single event
+        corresponding to the privacy loss samples.
+      - If ``other_event`` is a single ``DpEvent``, we calibrate the composition
+        of the mechanism whose privacy loss samples we computed with
+        ``other_event``, assuming ``other_event`` is fixed across the sweep.
+      - If ``other_event`` is an iterable of ``DpEvent`` objects, it yields one
+        event per hyperparameter value, corresponding to composition with an
+        event that varies with the calibrated hyperparameter (for example,
+        ``[GaussianDpEvent(sigma_1), GaussianDpEvent(sigma_2)]``).
+
       Cannot be combined with importance-weighted samples.
+    base_delta: Optional verification threshold in ``(0, delta)``. Required when
+      ``positive_samples`` or ``negative_samples`` is not a ``Sequence``. For
+      lazy iterators, only consumed entries can be checked without exhausting
+      the iterator, so the caller is responsible for ensuring
+      :func:`get_overall_delta` over the full sweep (including unconsumed future
+      entries) is at most ``delta``, e.g., via
+      :func:`minimum_samples_per_verification` or :func:`get_base_delta`. If
+      ``None`` (for ``Sequence`` inputs), computed automatically from the
+      samples.
 
   Returns:
     Either ``(True, i)``, or ``(False, base_delta)``. If there is an associated
@@ -551,47 +648,74 @@ def perform_calibration_from_samples(
     :math:`(\varepsilon, \text{base\_delta})`-DP (i.e., one that can be
     calibrated without Monte Carlo verification).
   """  # fmt: skip
-  _validate.non_empty(positive_samples=positive_samples)
-  num_values = len(positive_samples)
-  if negative_samples is None:
-    negative_samples = [None] * num_values
-  elif len(negative_samples) != num_values:
-    raise ValueError(
-        'positive_samples and negative_samples must have the same length.'
-    )
-  if other_event is None:
-    other_events = [None] * num_values
-  elif isinstance(other_event, Sequence):
-    other_events = [_convert_to_accountant(e) for e in other_event]
-  else:
-    other_events = [_convert_to_accountant(other_event)] * num_values
+  _validate.non_negative(epsilon=epsilon)
+  _validate.in_range(0, 1, closed='right', delta=delta)
+  if base_delta is not None:
+    _validate.in_range(0, delta, closed='neither', base_delta=base_delta)
 
-  all_samples = [
-      s for s in [*positive_samples, *negative_samples] if s is not None
+  seq_lengths = [
+      len(x)
+      for x in (positive_samples, negative_samples, other_event)
+      if isinstance(x, Sequence)
   ]
-  # TODO: Support a per-hyperparameter base_delta.
-  base_delta = get_base_delta(
-      [s.num_samples for s in all_samples],
-      delta,
-      [s.support_bound for s in all_samples],
+  if seq_lengths:
+    if min(seq_lengths) == 0:
+      raise ValueError('Input sequences must be non-empty.')
+    if len(set(seq_lengths)) > 1:
+      raise ValueError('Input sequences must have the same length.')
+
+  threshold, validate_sample = _resolve_base_delta(
+      delta, base_delta, positive_samples, negative_samples
   )
 
-  def _passes(i: int) -> bool:
-    positive_delta = delta_from_epsilon_and_samples(
-        epsilon, positive_samples[i], other_events[i]
+  def _passes(
+      sample: PrivacyLossSamples,
+      accountant: dp_accounting.pld.PLDAccountant | None,
+  ) -> bool:
+    if validate_sample is not None:
+      validate_sample(sample)
+    return (
+        delta_from_epsilon_and_samples(epsilon, sample, accountant) <= threshold
     )
-    if positive_delta > base_delta:
-      return False
-    if negative_samples[i] is None:
-      return True
-    negative_delta = delta_from_epsilon_and_samples(
-        epsilon, negative_samples[i], other_events[i]
-    )
-    return negative_delta <= base_delta
 
-  for i in range(num_values):
-    if not _passes(i):
-      # This hyperparameter does not pass verification, return the previous one
-      # (or fall back to base_delta if even the first one fails).
-      return (True, i - 1) if i > 0 else (False, base_delta)
-  return True, num_values - 1
+  neg_iter = iter(negative_samples) if negative_samples is not None else None
+  if isinstance(other_event, Iterable):
+    other_iter = (_convert_to_accountant(event) for event in other_event)
+    fixed_accountant = None
+  else:
+    other_iter = None
+    fixed_accountant = (
+        _convert_to_accountant(other_event) if other_event is not None else None
+    )
+
+  sentinel = object()
+  last_passed_index = -1
+  for i, pos_sample in enumerate(positive_samples):
+    if other_iter is not None:
+      try:
+        accountant = next(other_iter)
+      except StopIteration as e:
+        raise ValueError('Input iterables must have the same length.') from e
+    else:
+      accountant = fixed_accountant
+
+    if not _passes(pos_sample, accountant):
+      return (True, i - 1) if i > 0 else (False, threshold)
+
+    if neg_iter is not None:
+      try:
+        neg_sample = next(neg_iter)
+      except StopIteration as e:
+        raise ValueError('Input iterables must have the same length.') from e
+      if neg_sample is not None and not _passes(neg_sample, accountant):
+        return (True, i - 1) if i > 0 else (False, threshold)
+
+    last_passed_index = i
+
+  if (
+      other_iter is not None and next(other_iter, sentinel) is not sentinel
+  ) or (neg_iter is not None and next(neg_iter, sentinel) is not sentinel):
+    raise ValueError('Input iterables must have the same length.')
+  if last_passed_index < 0:
+    raise ValueError('Expected non-empty sample iterables.')
+  return True, last_passed_index
