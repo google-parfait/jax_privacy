@@ -77,11 +77,13 @@ focused on bugs, maintainability, and the repository conventions below.
 
 ## 3. Comments, Docstrings & Typing
 
-*   **Inline comment brevity**: Default to zero inline `#` comments; flag blocks
-    with more comment lines than code lines or comments that restate the code.
-    Keep necessary `#` comments to 1-2 lines maximum without backticks, and put
-    algorithmic implementation details in `#` comments rather than public
-    docstrings.
+*   **Inline comment brevity**: Most code needs no `#` comments, and most
+    comments should be 1-2 lines; flag comments that restate the code. Code
+    whose purpose or correctness is not obvious from local context, or that
+    would otherwise surprise a reader, should have a comment explaining the
+    reasoning, trade-offs, or invariants behind it. Keep comments concise and
+    free of backticks. Put algorithmic implementation details in `#` comments
+    rather than public docstrings.
 *   **Docstrings & docs**: Keep module docstrings short (~10-15 lines, public
     API only) and generic (no caller-specific or dataset-specific notes). Public
     APIs require Google-style rST docstrings (double backticks `` ``code`` ``
