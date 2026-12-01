@@ -958,7 +958,9 @@ class DPTrainerInitTest(parameterized.TestCase):
   ):
     """init(rng=...) seeds each stream in isolation and draws fresh on None."""
     params = jnp.array([1.0, 2.0])
-    dataset = np.arange(16, dtype=np.float32).reshape((8, 2))
+    # Non-collinear examples prevent gradient clipping from collapsing distinct
+    # batches onto identical updates (causing spurious fit() == fit() flakes).
+    dataset = np.random.default_rng(0).normal(size=(16, 2)).astype(np.float32)
     config = _make_config(
         iterations=4,
         noise_multiplier=noise,
