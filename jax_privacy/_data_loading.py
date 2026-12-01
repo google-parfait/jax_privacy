@@ -21,7 +21,7 @@ import concurrent.futures
 import copy
 import functools
 import itertools
-from typing import Any, TYPE_CHECKING, TypeAlias
+from typing import Any, TypeAlias
 
 from absl import logging
 import jax
@@ -30,12 +30,11 @@ from jax_privacy import batch_selection
 import numpy as np
 import optax
 
-# Guarded by TYPE_CHECKING so grain remains an optional runtime dependency.
-if TYPE_CHECKING:
-  import grain.python as grain  # pylint: disable=g-import-not-at-top
-
 PyTree: TypeAlias = Any
 BatchAndPadding: TypeAlias = tuple[optax.ArrayTree, jax.Array]
+
+# Shared thread pool for parallel MapDataset element reads across calls.
+_LOAD_POOL = concurrent.futures.ThreadPoolExecutor()
 
 
 def is_map_dataset(dataset: Any) -> bool:
@@ -44,23 +43,12 @@ def is_map_dataset(dataset: Any) -> bool:
   return any(x in ("MapDataset", "RandomAccessDataSource") for x in names)
 
 
-def _from_pytree(
+def _read_pytree_batch(
+    indices: np.ndarray,
     dataset: optax.ArrayTree,
-    strategy: batch_selection.BatchSelectionStrategy,
-    *,
-    rng: np.random.Generator,
-    padding_example: Any = None,
-    pad_to_multiple_of: int = 1,
-    microbatch_size: int | None = None,
-    initial_step: int = 0,
     sharding: jax.sharding.NamedSharding | None = None,
-    max_workers: int | None = None,
-) -> Iterator[BatchAndPadding]:
-  """Yields padded (batch, is_padding_example) pairs from an array PyTree."""
-  del max_workers
-  num_examples = _validate.batched(dataset, padding_example)
-  _validate.equal_across_hosts(dataset=jax.tree.map(lambda x: x[0], dataset))
-  index_iterator = strategy.batch_iterator(num_examples, rng=rng)
+) -> BatchAndPadding:
+  """Indexes an in-memory array PyTree, zeros -1 slots, and places on device."""
 
   # When sharding across a mesh (including multi-controller JAX),
   # make_array_from_callback slices and transfers only the process-addressable
@@ -72,19 +60,11 @@ def _from_pytree(
       return jax.device_put(x)
     return jax.make_array_from_callback(x.shape, sharding, lambda idx: x[idx])
 
-  def _index_and_zero(x, indices):
+  def _index_and_zero(x):
     mask = np.expand_dims(indices == -1, tuple(range(1, x.ndim)))
     return _to_device(np.where(mask, 0, x[indices]))
 
-  # Fast-forward the index iterator to initial_step when resuming from a
-  # checkpoint, without materializing or transferring skipped batches.
-  # TODO: Investigate stateful iterator instead of rng replay.
-  for indices in itertools.islice(index_iterator, initial_step, None):
-    indices = batch_selection.pad_to_multiple_of(
-        indices, pad_to_multiple_of, microbatch_size=microbatch_size
-    )
-    fn = functools.partial(_index_and_zero, indices=indices)
-    yield jax.tree.map(fn, dataset), _to_device(indices == -1)
+  return jax.tree.map(_index_and_zero, dataset), _to_device(indices == -1)
 
 
 def _read_batch(
@@ -162,44 +142,47 @@ def _read_batch(
   return batch, is_pad
 
 
-def _from_pygrain(
-    dataset: grain.RandomAccessDataSource,
-    strategy: batch_selection.BatchSelectionStrategy,
+def _zero_leaf(x: Any) -> np.ndarray:
+  """Returns a NumPy zero array matching x's shape and dtype."""
+  x = x if hasattr(x, "shape") else np.asarray(x)
+  return np.zeros(x.shape, dtype=x.dtype)
+
+
+def validate_dataset(
+    dataset: Any, padding_example: Any = None
+) -> tuple[int, Any]:
+  """Validates dataset across hosts, returning (num_examples, pad_example)."""
+  if is_map_dataset(dataset):
+    if padding_example is None:
+      # Assumes uniform record shapes; mismatched shapes fail downstream anyway.
+      logging.info("Inferring padding_example from dataset[0].")
+      padding_example = dataset[0]
+    _validate.equal_across_hosts(dataset=dataset[0])
+    return len(dataset), padding_example
+  num_examples = _validate.batched(dataset, padding_example)
+  _validate.equal_across_hosts(dataset=jax.tree.map(lambda x: x[0], dataset))
+  return num_examples, padding_example
+
+
+def load_batch(
+    dataset: Any,
+    indices: np.ndarray,
     *,
-    rng: np.random.Generator,
-    padding_example: Any = None,
-    pad_to_multiple_of: int = 1,
-    microbatch_size: int | None = None,
-    initial_step: int = 0,
+    padding_example: Any,
     sharding: jax.sharding.NamedSharding | None = None,
-    max_workers: int | None = None,
-) -> Iterator[BatchAndPadding]:
-  """Yields padded (batch, is_padding_example) pairs from a MapDataset."""
+    executor: concurrent.futures.Executor = _LOAD_POOL,
+) -> BatchAndPadding:
+  """Loads a (batch, is_padding_example) pair from a PyTree or MapDataset."""
+  if not is_map_dataset(dataset):
+    return _read_pytree_batch(indices, dataset, sharding)
   if padding_example is None:
-    # Assumes uniform record shapes; mismatched shapes fail downstream anyway.
-    logging.info("Inferring padding_example from dataset[0].")
-    padding_example = dataset[0]
-  _validate.equal_across_hosts(dataset=dataset[0])
-  index_iterator = strategy.batch_iterator(len(dataset), rng=copy.deepcopy(rng))
-
-  def _zero_leaf(x: Any) -> np.ndarray:
-    x = x if hasattr(x, "shape") else np.asarray(x)
-    return np.zeros(x.shape, dtype=x.dtype)
-
+    raise ValueError("padding_example is required for MapDataset.")
   padding_element = jax.tree.map(_zero_leaf, padding_example)
-
   # TODO: Skip or zero out MapDataset elements whose structure,
   # shape, or dtype does not match padding_example, and document this as a
   # formal guarantee.
-  def _get_element(idx: int) -> Any:
-    return padding_element if idx == -1 else dataset[idx]
-
-  with concurrent.futures.ThreadPoolExecutor(max_workers) as executor:
-    for indices in itertools.islice(index_iterator, initial_step, None):
-      indices = batch_selection.pad_to_multiple_of(
-          indices, pad_to_multiple_of, microbatch_size=microbatch_size
-      )
-      yield _read_batch(indices, _get_element, sharding, executor)
+  get_element = lambda idx: padding_element if idx == -1 else dataset[idx]
+  return _read_batch(indices, get_element, sharding, executor)
 
 
 def batch_iterator(
@@ -214,7 +197,7 @@ def batch_iterator(
     sharding: jax.sharding.NamedSharding | None = None,
     max_workers: int | None = None,
 ) -> Iterator[BatchAndPadding]:
-  """Returns an iterator of padded (batch, is_padding_example) pairs.
+  """Yields padded (batch, is_padding_example) pairs.
 
   Formal Guarantees:
     - Non-padding examples are sampled according to ``strategy.batch_iterator``,
@@ -243,17 +226,23 @@ def batch_iterator(
     max_workers: Optional thread pool size for parallel element retrieval when
       ``dataset`` is a ``MapDataset``.
 
-  Returns:
-    An iterator yielding ``(batch, is_padding_example)`` pairs on device.
+  Yields:
+    ``(batch, is_padding_example)`` pairs on device.
   """
-  kwargs = dict(
-      padding_example=padding_example,
-      rng=rng,
-      pad_to_multiple_of=pad_to_multiple_of,
-      microbatch_size=microbatch_size,
-      initial_step=initial_step,
-      sharding=sharding,
-      max_workers=max_workers,
-  )
-  fn = _from_pygrain if is_map_dataset(dataset) else _from_pytree
-  return fn(dataset, strategy, **kwargs)
+  num_examples, padding_example = validate_dataset(dataset, padding_example)
+  index_iterator = strategy.batch_iterator(num_examples, rng=copy.deepcopy(rng))
+  with concurrent.futures.ThreadPoolExecutor(max_workers) as executor:
+    # Fast-forward the index iterator to initial_step when resuming from a
+    # checkpoint, without materializing or transferring skipped batches.
+    # TODO: Investigate stateful iterator instead of rng replay.
+    for indices in itertools.islice(index_iterator, initial_step, None):
+      indices = batch_selection.pad_to_multiple_of(
+          indices, pad_to_multiple_of, microbatch_size=microbatch_size
+      )
+      yield load_batch(
+          dataset,
+          indices,
+          padding_example=padding_example,
+          sharding=sharding,
+          executor=executor,
+      )

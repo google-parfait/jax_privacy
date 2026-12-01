@@ -369,6 +369,27 @@ class BatchIteratorTest(parameterized.TestCase):
       # Guarantee 2: 1 template read (-1) + 1 read per batch position.
       self.assertCountEqual(calls, [-1, *indices.tolist()])
 
+  @parameterized.named_parameters(*_DATASET_TYPES)
+  def test_load_batch(self, to_dataset):
+    raw = {
+        'x': np.arange(12, dtype=np.float32).reshape((4, 3)) + 1.0,
+        'y': np.arange(4, dtype=np.int32) + 10,
+    }
+    dataset = to_dataset(raw)
+    _, padding_example = _data_loading.validate_dataset(dataset)
+    indices = np.array([2, -1, 0, -1])
+    batch, is_pad = _data_loading.load_batch(
+        dataset, indices, padding_example=padding_example
+    )
+    np.testing.assert_array_equal(is_pad, [False, True, False, True])
+    np.testing.assert_allclose(batch['x'][0], raw['x'][2])
+    np.testing.assert_allclose(batch['x'][2], raw['x'][0])
+    np.testing.assert_allclose(batch['x'][1::2], np.zeros((2, 3)))
+    np.testing.assert_array_equal(batch['y'], [raw['y'][2], 0, raw['y'][0], 0])
+    if _data_loading.is_map_dataset(dataset):
+      with self.assertRaisesRegex(ValueError, 'padding_example'):
+        _data_loading.load_batch(dataset, indices, padding_example=None)
+
 
 class DPTrainerTest(parameterized.TestCase):
   """Tests for the DPTrainer class."""
