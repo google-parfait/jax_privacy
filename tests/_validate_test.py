@@ -61,6 +61,13 @@ class ValidateTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'Expected x='):
       _validate.in_range(0, 1, closed='neither', x=[0.5, 1.0])
 
+  def test_finite(self):
+    _validate.finite(x=1.0, y=[0.0, -2.0], z=jax.numpy.zeros(3))
+    with self.assertRaisesRegex(ValueError, 'Expected y=inf to be finite. Why'):
+      _validate.finite(context='Why', x=1.0, y=float('inf'))
+    with self.assertRaisesRegex(ValueError, 'Expected x='):
+      _validate.finite(x=[1.0, float('nan')])
+
   def test_ndim(self):
     _validate.ndim(1, x=[1, 2, 3], y=jax.numpy.zeros(4))
     _validate.ndim(2, m=jax.numpy.eye(3))
@@ -122,6 +129,35 @@ class ValidateTest(parameterized.TestCase):
       _validate.explicit_mesh(status=True, device_mesh=auto)
     with self.assertRaisesRegex(ValueError, 'AxisType.Auto'):
       _validate.explicit_mesh(status=False, device_mesh=explicit)
+
+  def test_is_none(self):
+    _validate.is_none(x=None, y=None)
+    with self.assertRaisesRegex(ValueError, r'^Expected x=5 to be None\.$'):
+      _validate.is_none(x=5)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x=5 to be None\. Extra context\.$'
+    ):
+      _validate.is_none('Extra context.', x=5)
+
+  def test_not_none(self):
+    _validate.not_none(x=0, y=False)
+    with self.assertRaisesRegex(ValueError, r'^Expected x to not be None\.$'):
+      _validate.not_none(x=None)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x to not be None\. Extra context\.$'
+    ):
+      _validate.not_none('Extra context.', x=None)
+
+  def test_is_int(self):
+    _validate.is_int(x=3, y=3.0)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x=2\.5 to be an integer\.$'
+    ):
+      _validate.is_int(x=2.5)
+    with self.assertRaisesRegex(
+        ValueError, r'^Expected x=2\.5 to be an integer\. Extra context\.$'
+    ):
+      _validate.is_int(context='Extra context.', x=2.5)
 
 
 if __name__ == '__main__':

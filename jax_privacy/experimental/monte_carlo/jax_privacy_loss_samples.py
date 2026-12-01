@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Monte Carlo discretized privacy-loss sample accumulation."""
+"""Monte Carlo discretized privacy-loss sample accumulation and calibration."""
 
+from collections.abc import Iterable, Sequence
+import itertools
 import math
 
 import jax
@@ -26,6 +28,7 @@ from jax_privacy.experimental.monte_carlo import jax_scoring
 import numpy as np
 
 __all__ = [
+    'calibrate_noise_multiplier',
     'privacy_loss_samples',
 ]
 
@@ -146,6 +149,25 @@ def _sample_losses_and_bin(
   )
 
 
+def _resolve_sample_counts(
+    num_samples: int, microbatch_size: int | None, grid_size: int
+) -> tuple[int, int]:
+  """Validates and rounds ``(num_samples, microbatch_size)`` to full batches."""
+  if microbatch_size is None:
+    microbatch_size = num_samples
+  _validate.positive(
+      num_samples=num_samples,
+      microbatch_size=microbatch_size,
+      grid_size=grid_size,
+  )
+  num_devices = jax.device_count()
+  microbatch_size = min(microbatch_size, num_samples)
+  microbatch_size = math.ceil(microbatch_size / num_devices) * num_devices
+  # Round up so every microbatch is full; treats num_samples as a minimum.
+  num_samples = math.ceil(num_samples / microbatch_size) * microbatch_size
+  return num_samples, microbatch_size
+
+
 def privacy_loss_samples(
     strategy: _Strategy,
     noise_multiplier: float,
@@ -169,6 +191,17 @@ def privacy_loss_samples(
   ``dp_accounting``'s PLD convention, rounding up makes each stored loss an
   over-estimate of the true loss.
 
+  Example:
+    >>> import jax
+    >>> import numpy as np
+    >>> from jax_privacy import batch_selection
+    >>> strategy = batch_selection.MinSepRandomAllocation(1, 1, 1)
+    >>> pos, neg = privacy_loss_samples(
+    ...     strategy, 1.0, np.array([1.0]), jax.random.key(0), num_samples=1000
+    ... )
+    >>> int(pos.num_samples), int(neg.num_samples)
+    (1000, 1000)
+
   Args:
     strategy: The batch selection strategy. Supported:
       ``MinSepRandomAllocation`` and ``RandomAllocationSampling``.
@@ -190,19 +223,9 @@ def privacy_loss_samples(
     :class:`~.delta_calculation.PrivacyLossSamples` holding the nonzero bin
     grid points and counts for ``L(y)`` (``y ~ P``) and ``-L(y)`` (``y ~ Q``).
   """
-  if microbatch_size is None:
-    microbatch_size = num_samples
-  _validate.positive(
-      num_samples=num_samples,
-      microbatch_size=microbatch_size,
-      grid_size=grid_size,
+  num_samples, microbatch_size = _resolve_sample_counts(
+      num_samples, microbatch_size, grid_size
   )
-  num_devices = jax.device_count()
-  microbatch_size = min(microbatch_size, num_samples)
-  microbatch_size = math.ceil(microbatch_size / num_devices) * num_devices
-  # Round up so every microbatch is full; treats num_samples as a minimum.
-  num_samples = math.ceil(num_samples / microbatch_size) * microbatch_size
-
   grid = np.r_[np.linspace(grid_lo, grid_hi, grid_size), np.inf]
   counts_pos, counts_neg = _sample_losses_and_bin(
       strategy,
@@ -214,3 +237,134 @@ def privacy_loss_samples(
       microbatch_size=microbatch_size,
   )
   return _to_samples(counts_pos, grid), _to_samples(counts_neg, grid)
+
+
+def calibrate_noise_multiplier(
+    epsilon: float,
+    delta: float,
+    *,
+    strategy: _Strategy,
+    noise_multipliers: np.typing.ArrayLike,
+    c_col: jax.typing.ArrayLike,
+    key: jax.Array,
+    num_samples: int,
+    microbatch_size: int | None = None,
+    grid_lo: float = -20.0,
+    grid_hi: float = 30.0,
+    grid_size: int = 50_000,
+    other_event: (
+        delta_calculation.DpEventOrAccountant
+        | Iterable[delta_calculation.DpEventOrAccountant]
+        | None
+    ) = None,
+) -> tuple[bool, float]:
+  r"""Calibrates the lowest passing noise multiplier via lazy MC verification.
+
+  Steps through ``noise_multipliers`` from highest privacy (largest ``sigma``)
+  to lowest privacy (smallest ``sigma``), calling :func:`privacy_loss_samples`
+  at most once per candidate and passing ``(positive_samples,
+  negative_samples)`` lazily to
+  :func:`~.delta_calculation.perform_calibration_from_samples`. Sampling stops
+  as soon as a candidate fails verification, so remaining candidates in
+  ``noise_multipliers`` are never evaluated.
+
+  Example:
+    >>> import jax
+    >>> import numpy as np
+    >>> from jax_privacy import batch_selection
+    >>> strategy = batch_selection.MinSepRandomAllocation(1, 1, 1)
+    >>> passes, best_nm = calibrate_noise_multiplier(
+    ...     2.0,
+    ...     0.1,
+    ...     strategy=strategy,
+    ...     noise_multipliers=[2.0, 1.0, 0.3],
+    ...     c_col=np.array([1.0]),
+    ...     key=jax.random.key(0),
+    ...     num_samples=10_000,
+    ...     grid_size=500,
+    ... )
+    >>> passes, best_nm
+    (True, 1.0)
+
+  Args:
+    epsilon: Target epsilon parameter of the DP guarantee.
+    delta: Target delta parameter of the DP guarantee.
+    strategy: The batch selection strategy. Supported:
+      ``MinSepRandomAllocation`` and ``RandomAllocationSampling``.
+    noise_multipliers: 1D sequence or array of finite positive candidate noise
+      multipliers ordered from highest to lowest privacy (non-increasing).
+    c_col: The nonzero first-column band of the Toeplitz matrix ``C``, with
+      ``len(c_col) <= b`` so participation bands do not overlap.
+    key: JAX PRNG key, split sequentially across evaluated candidates.
+    num_samples: Minimum number of samples per direction for each candidate;
+      rounded up to a whole multiple of ``microbatch_size``. To target a
+      specific ``base_delta``, pass
+      :func:`~.delta_calculation.minimum_samples_to_calibrate`.
+    microbatch_size: Samples processed across devices per batch, rounded up to a
+      multiple of :func:`jax.device_count`; defaults to ``num_samples``.
+    grid_lo: Lowest grid point.
+    grid_hi: Highest finite grid point.
+    grid_size: Number of finite grid points spanning ``[grid_lo, grid_hi]``.
+    other_event: Optional ``DpEvent``, ``PLDAccountant``, or iterable thereof
+      passed through to
+      :func:`~.delta_calculation.perform_calibration_from_samples`.
+
+  Returns:
+    ``(True, best_noise_multiplier)`` where ``best_noise_multiplier`` is the
+    smallest passing candidate before the first failure, or
+    ``(False, base_delta)`` if even the first candidate fails verification (in
+    which case the caller should fall back to a mechanism known to satisfy
+    :math:`(\varepsilon, \text{base\_delta})`-DP).
+  """
+  _make_pattern_sampler(strategy)
+
+  nms = np.asarray(noise_multipliers, dtype=float)
+  _validate.ndim(1, noise_multipliers=nms)
+  _validate.non_empty(noise_multipliers=nms)
+  _validate.in_range(0, np.inf, closed='neither', noise_multipliers=nms)
+  if np.any(nms[:-1] < nms[1:]):
+    raise ValueError(
+        'noise_multipliers must be in non-increasing'
+        ' (highest to lowest privacy) order.'
+    )
+  if isinstance(other_event, Sequence) and len(other_event) != len(nms):
+    raise ValueError(
+        'other_event must have the same length as noise_multipliers.'
+    )
+
+  num_samples, microbatch_size = _resolve_sample_counts(
+      num_samples, microbatch_size, grid_size
+  )
+  base_delta = delta_calculation.get_base_delta(num_samples, delta)
+
+  def _sample_pairs():
+    current_key = key
+    for nm in nms:
+      current_key, subkey = jax.random.split(current_key)
+      yield privacy_loss_samples(
+          strategy,
+          float(nm),
+          c_col,
+          subkey,
+          num_samples=num_samples,
+          microbatch_size=microbatch_size,
+          grid_lo=grid_lo,
+          grid_hi=grid_hi,
+          grid_size=grid_size,
+      )
+
+  # Split paired (pos, neg) stream without buffering past the active candidate.
+  pos_pairs, neg_pairs = itertools.tee(_sample_pairs(), 2)
+  passes, index_or_base_delta = (
+      delta_calculation.perform_calibration_from_samples(
+          epsilon,
+          delta,
+          positive_samples=(pos for pos, _ in pos_pairs),
+          negative_samples=(neg for _, neg in neg_pairs),
+          other_event=other_event,
+          base_delta=base_delta,
+      )
+  )
+  if passes:
+    return True, float(nms[int(index_or_base_delta)])
+  return False, float(index_or_base_delta)
