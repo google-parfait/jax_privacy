@@ -345,10 +345,12 @@ class BandMFConfig:
         )
     if self.truncated_batch_size is not None:
       _validate.non_negative(truncated_batch_size=self.truncated_batch_size)
+      _validate.not_none(
+          context='Required when truncated_batch_size is set.',
+          num_examples=self.num_examples,
+      )
     if self.num_examples is not None:
       _validate.non_negative(num_examples=self.num_examples)
-    if self.truncated_batch_size is not None and self.num_examples is None:
-      raise ValueError('truncated_batch_size requires num_examples to be set.')
     if self.sampling_strategy != SamplingStrategy.CYCLIC_POISSON:
       _validate.is_none(
           context=f'Not supported with {self.sampling_strategy.name}.',
@@ -487,11 +489,10 @@ class BandMFConfig:
 
   def _check_calibrated(self) -> None:
     """Raises ValueError if noise_multiplier has not been set."""
-    if self.noise_multiplier is None:
-      raise ValueError(
-          'noise_multiplier is not set. Call calibrate() or provide'
-          ' noise_multiplier directly.'
-      )
+    _validate.not_none(
+        'Call calibrate() or provide noise_multiplier directly.',
+        noise_multiplier=self.noise_multiplier,
+    )
 
   def calibrate(
       self,
