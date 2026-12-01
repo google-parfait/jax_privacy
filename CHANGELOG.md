@@ -20,6 +20,19 @@ The format is based on https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Changed
+
+-   **`clipped_grad` `aux.grad_norms` now reports post-`pre_clipping_transform`
+    norms**: With `return_grad_norms=True`, `aux.grad_norms` is now the
+    per-example L2 norm of the gradient *after* `pre_clipping_transform`, i.e.
+    the value compared against `l2_clip_norm` to decide clipping (and used for
+    SlaClip slack). Earlier 2.x releases reported the norm of the raw gradient,
+    which differs whenever a non-identity transform is used (for example,
+    `optimizers.scale_then_privatize` in `DPTrainer`). Callers using the default
+    identity transform are unaffected. With `grid_scale`, gradients are clipped
+    slightly below `l2_clip_norm`, so `grad_norms > l2_clip_norm` slightly
+    undercounts clipped examples.
+
 ## [2.5.0] - 2026-11-17
 
 ### Added
