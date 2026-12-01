@@ -321,6 +321,11 @@ class BandMFConfig:
         l2_clip_norm=self.l2_clip_norm,
         normalize_by=self.normalize_by,
     )
+    if self.rescale_to_unit_norm:
+      _validate.finite(
+          context='l2_clip_norm must be finite when rescale_to_unit_norm=True.',
+          l2_clip_norm=self.l2_clip_norm,
+      )
     _validate.bounded_1d(self.strategy, self.iterations)
     if self.sampling_strategy == SamplingStrategy.CYCLIC_RANDOM_ALLOCATION:
       max_participations = math.ceil(self.iterations / self.num_bands)
@@ -333,6 +338,11 @@ class BandMFConfig:
     )
     if self.noise_multiplier is not None:
       _validate.non_negative(noise_multiplier=self.noise_multiplier)
+      if self.noise_multiplier > 0:
+        _validate.finite(
+            context='Noise stddev scales with it when noise_multiplier > 0.',
+            l2_clip_norm=self.l2_clip_norm,
+        )
     if self.truncated_batch_size is not None:
       _validate.non_negative(truncated_batch_size=self.truncated_batch_size)
     if self.num_examples is not None:
@@ -435,6 +445,8 @@ class BandMFConfig:
 
   def _get_dp_event(self, sigma: float) -> dp_accounting.DpEvent:
     """Returns a DpEvent for the BandMF mechanism."""
+    if sigma == 0.0 or np.isinf(self.l2_clip_norm):
+      return dp_accounting.NonPrivateDpEvent()
     match self.sampling_strategy:
       case SamplingStrategy.CYCLIC_RANDOM_ALLOCATION:
         if not float(self.expected_participations).is_integer():
@@ -503,6 +515,10 @@ class BandMFConfig:
     Returns:
       A new BandMFConfig with calibrated ``noise_multiplier``.
     """
+    _validate.finite(
+        context='Cannot calibrate noise for unbounded sensitivity.',
+        l2_clip_norm=self.l2_clip_norm,
+    )
     noise_multiplier = dp_accounting.calibrate_dp_mechanism(
         make_fresh_accountant=lambda: accountant_fn(self._neighboring_relation),
         make_event_from_param=self._get_dp_event,
@@ -597,34 +613,42 @@ class BandMFConfig:
           keep_batch_dim=performance_flags.keep_batch_dim,
       )
 
-    max_column_norm = self._max_column_norm
-    column_normalize_for_n = self.iterations if self.column_normalize else None
-    # Keep closed-over Toeplitz coefficients uncommitted so shard_map in
-    # with_sharding_specs does not see AxisType.Auto constants; np.asarray
-    # strips any mesh sharding already attached to self.strategy.
-    with jax.set_mesh(None):
-      strategy = np.asarray(self.strategy, dtype=performance_flags.dtype)
-      noising_matrix = toeplitz.inverse_as_streaming_matrix(
-          strategy, column_normalize_for_n
-      )
-
-    query_sensitivity = clipped_grad_transform(lambda: None).sensitivity()
-
     dp_event = self._get_dp_event(self.noise_multiplier)
-
-    privatizer = noise_addition.matrix_factorization_privatizer(
-        noising_matrix,
-        stddev=float(
-            self.noise_multiplier * query_sensitivity * max_column_norm
-        ),
-        rng=rng,
-        dtype=performance_flags.dtype,
-        intermediate_strategy=performance_flags.intermediate_strategy,
-    )
-    if performance_flags.param_specs is not None:
-      privatizer = sharding_utils.with_sharding_specs(
-          privatizer, performance_flags.param_specs
+    if self.noise_multiplier == 0.0:
+      # The matrix-factorization path below does not handle the noise-free
+      # case: when l2_clip_norm=inf the sensitivity is inf, so
+      # stddev = 0 * inf = nan and training diverges instead of adding zero
+      # noise as intended. Hence we use an identity privatizer, letting a
+      # noise-free BandMF config serve as a control in experiments.
+      privatizer = optax.identity()
+    else:
+      max_column_norm = self._max_column_norm
+      column_normalize_for_n = (
+          self.iterations if self.column_normalize else None
       )
+      # Keep closed-over Toeplitz coefficients uncommitted so shard_map in
+      # with_sharding_specs does not see AxisType.Auto constants; np.asarray
+      # strips any mesh sharding already attached to self.strategy.
+      with jax.set_mesh(None):
+        strategy = np.asarray(self.strategy, dtype=performance_flags.dtype)
+        noising_matrix = toeplitz.inverse_as_streaming_matrix(
+            strategy, column_normalize_for_n
+        )
+
+      query_sensitivity = clipped_grad_transform(lambda: None).sensitivity()
+      privatizer = noise_addition.matrix_factorization_privatizer(
+          noising_matrix,
+          stddev=float(
+              self.noise_multiplier * query_sensitivity * max_column_norm
+          ),
+          rng=rng,
+          dtype=performance_flags.dtype,
+          intermediate_strategy=performance_flags.intermediate_strategy,
+      )
+      if performance_flags.param_specs is not None:
+        privatizer = sharding_utils.with_sharding_specs(
+            privatizer, performance_flags.param_specs
+        )
 
     return DPExecutionPlan(
         clipped_grad=clipped_grad_transform,

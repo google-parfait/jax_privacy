@@ -61,6 +61,13 @@ class ValidateTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'Expected x='):
       _validate.in_range(0, 1, closed='neither', x=[0.5, 1.0])
 
+  def test_finite(self):
+    _validate.finite(x=1.0, y=[0.0, -2.0], z=jax.numpy.zeros(3))
+    with self.assertRaisesRegex(ValueError, 'Expected y=inf to be finite. Why'):
+      _validate.finite(context='Why', x=1.0, y=float('inf'))
+    with self.assertRaisesRegex(ValueError, 'Expected x='):
+      _validate.finite(x=[1.0, float('nan')])
+
   def test_ndim(self):
     _validate.ndim(1, x=[1, 2, 3], y=jax.numpy.zeros(4))
     _validate.ndim(2, m=jax.numpy.eye(3))

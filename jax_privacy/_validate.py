@@ -51,6 +51,13 @@ def divisible(**kwargs):
     raise ValueError(f'{a_name}={a} must be divisible by {b_name}={b}.')
 
 
+def finite(context: str = '', **kwargs):
+  """Validates that all values are finite (not inf or nan)."""
+  for name, value in kwargs.items():
+    if not np.all(np.isfinite(np.asarray(value))):
+      raise ValueError(f'Expected {name}={value} to be finite. {context}')
+
+
 def in_range(lo, hi, closed='both', **kwargs):
   """Validates that all values are in the interval from lo to hi.
 
