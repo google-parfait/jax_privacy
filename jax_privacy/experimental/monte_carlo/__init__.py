@@ -24,4 +24,5 @@
    jax_sample_generation
    jax_scoring
    sample_generation
+   strategy_optimization
 """
