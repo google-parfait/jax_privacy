@@ -12,9 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Centralized validation utilities for jax_privacy."""
+"""Centralized input validation utilities for jax_privacy.
 
-import math
+Generic validators accept named values via **kwargs so error messages include
+both the parameter name and offending value:
+
+  >>> from jax_privacy import _validate
+  >>> iterations, clip_norm, delta, num_examples = 10, 1.0, 1e-5, None
+  >>> _validate.positive(iterations=iterations, clip_norm=clip_norm)
+  >>> _validate.in_range(0, 1, closed='right', delta=delta)
+  >>> _validate.not_none('Required for truncation.', num_examples=num_examples)
+  Traceback (most recent call last):
+    ...
+  ValueError: Expected num_examples to not be None. Required for truncation.
+"""
+
 import zlib
 
 import jax
@@ -39,6 +51,24 @@ def positive(**kwargs):
   for name, value in kwargs.items():
     if np.any(np.asarray(value) <= 0):
       raise ValueError(f'Expected {name}={value} > 0.')
+
+
+def divisible(**kwargs):
+  """Validates that the first keyword argument is divisible by the second."""
+  items = list(kwargs.items())
+  if len(items) != 2:
+    raise ValueError(f'Expected 2 keyword arguments, got {len(items)}.')
+  (a_name, a), (b_name, b) = items[0], items[1]
+  positive(**{b_name: b})
+  if a % b != 0:
+    raise ValueError(f'{a_name}={a} must be divisible by {b_name}={b}.')
+
+
+def finite(context: str = '', **kwargs):
+  """Validates that all values are finite (not inf or nan)."""
+  for name, value in kwargs.items():
+    if not np.all(np.isfinite(np.asarray(value))):
+      raise ValueError(f'Expected {name}={value} to be finite. {context}')
 
 
 def in_range(lo, hi, closed='both', **kwargs):
@@ -118,16 +148,26 @@ def same_tree_structure(reference, **kwargs):
 
 def is_int(context: str = '', **kwargs):
   """Validates that all values are integers."""
+  suffix = f' {context}' if context else ''
   for name, value in kwargs.items():
     if value != int(value):
-      raise ValueError(f'Expected {name}={value} to be an integer. {context}')
+      raise ValueError(f'Expected {name}={value} to be an integer.{suffix}')
 
 
 def is_none(context: str = '', **kwargs):
   """Validates that all values are None."""
+  suffix = f' {context}' if context else ''
   for name, value in kwargs.items():
     if value is not None:
-      raise ValueError(f'Expected {name}={value} to be None. {context}')
+      raise ValueError(f'Expected {name}={value} to be None.{suffix}')
+
+
+def not_none(context: str = '', **kwargs):
+  """Validates that all values are not None."""
+  suffix = f' {context}' if context else ''
+  for name, value in kwargs.items():
+    if value is None:
+      raise ValueError(f'Expected {name} to not be None.{suffix}')
 
 
 def batched(pytree, padding_example=None) -> int:
@@ -280,34 +320,4 @@ def explicit_mesh(
     raise ValueError(
         f'Requires a non-empty {axis_type} mesh. Please set the mesh using'
         ' jax.set_mesh().'
-    )
-
-
-def per_host_batch_sharding(sharding: jax.sharding.NamedSharding):
-  """Validates that each host owns a disjoint slice of the batch axis.
-
-  Expects a sharding for a single array whose first dimension is the batch axis.
-  Raises ValueError if batch shards do not divide evenly across hosts, which
-  typically happens when model parallelism is larger than a single host:
-
-  - Single host: always passes.
-  - Multi-host TPUs: fails when model parallelism exceeds chips per host
-    (e.g., >4-way with 4 chips/host, or >8-way with 8 chips/host).
-  - Multi-host GPUs: fails when model parallelism exceeds GPUs per host
-    (e.g., >1-way with 1 GPU/host, or >8-way with 8 GPUs/host).
-
-  Args:
-    sharding: NamedSharding for an array whose first dimension is the batch
-      axis.
-  """
-  if jax.process_count() == 1:
-    return
-  batch_axes = sharding.spec[0] if sharding.spec else None
-  axes = (batch_axes,) if isinstance(batch_axes, str) else (batch_axes or ())
-  num_batch_shards = math.prod(sharding.mesh.shape[a] for a in axes)
-  if num_batch_shards % jax.process_count() != 0:
-    raise ValueError(
-        f'Batch sharding {sharding.spec} has {num_batch_shards} shards across'
-        f' {jax.process_count()} hosts; each host must own a disjoint batch'
-        ' slice.'
     )
