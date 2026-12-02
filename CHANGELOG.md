@@ -33,6 +33,15 @@ The format is based on https://keepachangelog.com/en/1.1.0/
     slightly below `l2_clip_norm`, so `grad_norms > l2_clip_norm` slightly
     undercounts clipped examples.
 
+### Fixed
+
+-   **Banded checkpointed scans**: Cap Equinox/Dinosaur scan checkpoints at
+    ``n`` and return 1 when the working set exceeds the memory budget, so
+    ``scan_fn='equinox'`` / ``'dinosaur'`` no longer overflow ``log2(0)``
+    for large ``n`` (e.g. ``n=10**7``, ``bands=64``) and no longer request
+    millions of checkpoints for small ``n``. Re-enabled the Equinox
+    ``test_optimize_improves_init`` case.
+
 ## [2.5.0] - 2026-11-17
 
 ### Added
