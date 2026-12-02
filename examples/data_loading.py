@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Demonstrates integration of jax_privacy.BatchSelectionStrategy <> PyGrain.
+"""Demonstrates integration of BatchSelectionStrategy <> PyGrain.
 
 This file is meant to demonstrate how the BatchSelectionStrategy API can be
 used with pygrain for efficient data loading from on-disk datasets. This example
