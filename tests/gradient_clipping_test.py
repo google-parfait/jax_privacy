@@ -500,7 +500,7 @@ class SlackClippingTest(parameterized.TestCase):
     self.assertEqual(with_slack.sensitivity(), baseline.sensitivity())
     self.assertEqual(with_slack.l2_norm_bound, bound)
 
-  def test_slack_uses_post_transform_norm_but_aux_keeps_raw_norm(self):
+  def test_slack_and_aux_grad_norms_use_post_transform_norm(self):
     output, aux = gradient_clipping.clipped_grad(
         self._linear_loss,
         l2_clip_norm=1.0,
@@ -512,7 +512,7 @@ class SlackClippingTest(parameterized.TestCase):
 
     chex.assert_trees_all_close(output.gradient, jnp.array([0.5]))
     chex.assert_trees_all_close(output.slack, jnp.array([0.5, 0.5, 0.0, 0.0]))
-    chex.assert_trees_all_close(aux.grad_norms, jnp.array([0.25]))
+    chex.assert_trees_all_close(aux.grad_norms, jnp.array([0.5]))
 
   def test_microbatching_and_normalization(self):
     query = gradient_clipping.clipped_grad(
@@ -644,6 +644,90 @@ class SlackClippingTest(parameterized.TestCase):
 
     self.assertEqual(output.gradient.dtype, dtype)
     self.assertEqual(output.slack.dtype, jnp.float32)
+
+
+class ClippedGradNormsTest(parameterized.TestCase):
+  """Tests that ``aux.grad_norms`` are the norms used to decide clipping."""
+
+  @staticmethod
+  def _linear_loss(params, example):
+    return jnp.sum(params * example)
+
+  def test_pre_clipping_transform_norms(self):
+    grads, aux = gradient_clipping.clipped_grad(
+        self._linear_loss,
+        l2_clip_norm=1.0,
+        keep_batch_dim=False,
+        pre_clipping_transform=lambda grad: 2.0 * grad,
+        return_grad_norms=True,
+    )(jnp.zeros(1), jnp.array([[0.4], [0.75], [1.5]]))
+
+    # Transformed grads [0.8], [1.5], [3.0]; the last two are clipped to [1.0].
+    chex.assert_trees_all_close(aux.grad_norms, jnp.array([0.8, 1.5, 3.0]))
+    chex.assert_trees_all_close(grads, jnp.array([2.8]))
+
+  @parameterized.named_parameters(
+      ('identity', lambda g: g),
+      ('uniform_scale', lambda g: 2.0 * g),
+      ('per_coordinate_scale', lambda g: g * jnp.array([4.0, 0.5])),
+  )
+  def test_grad_norms_agree_with_clipping_decision(self, transform):
+    l2_clip_norm = 1.0
+    query = gradient_clipping.clipped_grad(
+        self._linear_loss,
+        l2_clip_norm=l2_clip_norm,
+        keep_batch_dim=False,
+        pre_clipping_transform=transform,
+        return_grad_norms=True,
+    )
+    examples = jnp.array(
+        [[0.1, 0.1], [0.3, 0.0], [0.0, 1.5], [0.6, 0.6], [2.0, 0.0]]
+    )
+    for example in examples:
+      # With a batch of one, the output is that example's clipped gradient.
+      clipped, aux = query(jnp.zeros(2), example[None])
+      norm = float(aux.grad_norms[0])
+      was_clipped = float(optax.tree.norm(clipped)) < norm * (1 - 1e-6)
+      self.assertEqual(norm > l2_clip_norm, was_clipped, msg=f'{example=}')
+
+  def test_per_layer_post_transform_norms(self):
+    _, aux = gradient_clipping.clipped_grad(
+        lambda params, example: sum(
+            jnp.sum(params[k] * example[k]) for k in params
+        ),
+        l2_clip_norm={'a': 1.0, 'b': 3.0},
+        keep_batch_dim=False,
+        pre_clipping_transform=lambda grad: jax.tree.map(lambda g: 2 * g, grad),
+        return_grad_norms=True,
+    )(
+        {'a': jnp.zeros(1), 'b': jnp.zeros(1)},
+        {'a': jnp.array([[0.5], [1.5]]), 'b': jnp.array([[4.0], [2.0]])},
+    )
+
+    chex.assert_trees_all_close(
+        aux.grad_norms,
+        {'a': jnp.array([1.0, 3.0]), 'b': jnp.array([8.0, 4.0])},
+    )
+
+  def test_grid_scale_clips_below_l2_clip_norm(self):
+    with jax.enable_x64(True):
+      # num_params=4, l2_clip_norm=1.0, grid_scale=10 => adjusted clip norm of
+      # 1.0 * (1 - sqrt(4) / (2 * 10)) = 0.9.
+      rounded, aux = gradient_clipping.clipped_grad(
+          self._linear_loss,
+          l2_clip_norm=1.0,
+          grid_scale=10,
+          keep_batch_dim=False,
+          return_grad_norms=True,
+      )(
+          jnp.zeros(4, dtype=jnp.float64),
+          jnp.array([[0.95, 0.0, 0.0, 0.0]], dtype=jnp.float64),
+      )
+
+    # grad_norms (0.95) is below l2_clip_norm, yet the example is clipped to
+    # 0.9 before rounding: round(0.9 * 10) = 9 rather than round(9.5) = 10.
+    chex.assert_trees_all_close(aux.grad_norms, jnp.array([0.95]))
+    chex.assert_trees_all_equal(rounded, jnp.array([9, 0, 0, 0]))
 
 
 if __name__ == '__main__':

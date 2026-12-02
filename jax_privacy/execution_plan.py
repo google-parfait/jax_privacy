@@ -59,12 +59,12 @@ import functools
 import math
 from typing import Callable, Protocol
 
-from absl import logging
 import dp_accounting
 import jax
 import numpy as np
 import optax
 
+from . import _random
 from . import _validate
 from . import accounting
 from . import batch_selection
@@ -77,24 +77,13 @@ NeighboringRelation = dp_accounting.NeighboringRelation
 AccountantFn = Callable[[NeighboringRelation], dp_accounting.PrivacyAccountant]
 
 
-class CyclicInnerStrategy(enum.StrEnum):
-  """Specifies the "inner" sampling strategy for cyclic sampling strategies.
+class SamplingStrategy(enum.StrEnum):
+  """Specifies the batch selection strategy for ``BandMFConfig``."""
 
-  Both options assign each example to one of ``num_bands`` groups, and only let
-  a group participate in iterations matching its index modulo ``num_bands``.
-  They differ in how participations are chosen within the iterations a group is
-  eligible for.
-  """
-
-  POISSON = enum.auto()
-  """Each example participates in each eligible iteration independently with a
-  fixed probability, so the number of participations is random. See
-  :class:`~jax_privacy.batch_selection.CyclicPoissonSampling`."""
-
-  RANDOM_ALLOCATION = enum.auto()
-  """Each example participates in exactly ``expected_participations`` of its
-  eligible iterations, chosen uniformly at random. See
-  :class:`~jax_privacy.batch_selection.RandomAllocationSampling`."""
+  CYCLIC_POISSON = enum.auto()
+  CYCLIC_RANDOM_ALLOCATION = enum.auto()
+  MIN_SEP_POISSON = enum.auto()
+  MIN_SEP_RANDOM_ALLOCATION = enum.auto()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,9 +97,9 @@ class PerformanceFlags:
 
   Attributes:
     dtype: The dtype to use for noise generation and gradient aggregation.
-    noise_seed: Deprecated; pass ``noise_seed`` to
+    noise_seed: Deprecated; pass ``rng`` to
       :meth:`~jax_privacy.execution_plan.ExecutionPlanConfig.make` or
-      :class:`~jax_privacy.training.DPTrainer` instead.
+      :meth:`~jax_privacy.training.DPTrainer.init` instead.
     intermediate_strategy: Strategy for generating intermediate noise, controls
       sharding behavior for noise addition.
     microbatch_size: If set, per-example gradient computation is broken into
@@ -127,7 +116,7 @@ class PerformanceFlags:
   """
 
   dtype: jax.typing.DTypeLike = np.float32
-  # Deprecated; pass noise_seed to config.make() or DPTrainer instead.
+  # Deprecated; pass rng to config.make() or DPTrainer.init() instead.
   noise_seed: int | None = None
   intermediate_strategy: noise_addition.ShardingStrategies = (
       noise_addition.ShardingStrategies.DEFAULT
@@ -140,8 +129,8 @@ class PerformanceFlags:
   param_specs: sharding_utils.PartitionSpecPyTree | None = None
 
   def __post_init__(self):
-    if self.noise_seed is not None:
-      logging.warning('PerformanceFlags.noise_seed is deprecated.')
+    # Logs a deprecation warning as a side effect when noise_seed is set.
+    _random.resolve_rng(noise_seed=self.noise_seed)
     if self.spmd_axis_name is not None:
       if self.batch_axis_name is not None:
         raise ValueError('Cannot set both batch_axis_name and spmd_axis_name.')
@@ -223,6 +212,8 @@ class ExecutionPlanConfig(Protocol):
   def make(
       self,
       performance_flags: PerformanceFlags | None = None,
+      rng: np.random.Generator | int | None = None,
+      *,
       noise_seed: int | None = None,
   ) -> DPExecutionPlan:
     """Returns a ``DPExecutionPlan`` configured with ``performance_flags``.
@@ -230,9 +221,11 @@ class ExecutionPlanConfig(Protocol):
     Args:
       performance_flags: Optional performance flags controlling implementation
         details such as ``dtype``, sharding, and microbatching.
-      noise_seed: Optional seed for the noise-addition RNG. If ``None``, a fresh
-        random seed is drawn; pass an explicit seed for multi-host coordination
-        or reproducible tests (and keep it secret in production deployments).
+      rng: Optional random seed or ``numpy.random.Generator`` for the
+        noise-addition RNG. If ``None``, a fresh random seed is drawn; pass an
+        explicit seed or generator for deterministic runs (and keep it secret in
+        production deployments).
+      noise_seed: Deprecated; use ``rng`` instead.
     """
 
 
@@ -265,7 +258,7 @@ class BandMFConfig:
   Example Usage (DP-SGD with random allocation instead of Poisson sampling):
     >>> config = BandMFConfig.default(  # doctest: +SKIP
     ...   num_bands=1, iterations=1000, expected_participations=100,
-    ...   sub_strategy=CyclicInnerStrategy.RANDOM_ALLOCATION,
+    ...   sampling_strategy=SamplingStrategy.CYCLIC_RANDOM_ALLOCATION,
     ... ).calibrate(epsilon=1.0, delta=1e-5)
 
   References: `Choquette-Choo et al. (2023) <https://arxiv.org/abs/2306.08153>`_
@@ -274,13 +267,8 @@ class BandMFConfig:
   Attributes:
     iterations: The number of iterations the mechanism is defined for. Tip: Set
       this to be a multiple of ``num_bands`` for the best utility.
-    expected_participations: The number of times each example participates
-      across all iterations. With
-      :attr:`~jax_privacy.execution_plan.CyclicInnerStrategy.POISSON` this is an
-      expectation, and the Poisson sampling probability is derived as
-      ``expected_participations * num_bands / iterations``. With
-      :attr:`~jax_privacy.execution_plan.CyclicInnerStrategy.RANDOM_ALLOCATION`
-      this is the exact number of participations, and must be an integer.
+    expected_participations: The expected number of times each example
+      participates across all iterations.
     strategy: The Toeplitz coefficients of the BandMF strategy matrix.
     noise_multiplier: The ratio of noise standard deviation to the query
       sensitivity. The actual noise stddev is determined by this value, the
@@ -295,7 +283,7 @@ class BandMFConfig:
       always return batches of size at most ``truncated_batch_size``, and
       accounting will be based on truncated Poisson sampling (`Choquette-Choo et
       al. (2025) <https://arxiv.org/abs/2508.15089>`_). Only supported with
-      :attr:`~jax_privacy.execution_plan.CyclicInnerStrategy.POISSON`.
+      :attr:`~jax_privacy.execution_plan.SamplingStrategy.CYCLIC_POISSON`.
     num_examples: The number of examples in the dataset. Required when
       ``truncated_batch_size`` is set. Only set when the dataset size is
       considered public, non-sensitive information (e.g., when using zero-out
@@ -305,18 +293,14 @@ class BandMFConfig:
       otherwise it will be partitioned using
       :attr:`~jax_privacy.batch_selection.PartitionType.INDEPENDENT`. Only
       supported with
-      :attr:`~jax_privacy.execution_plan.CyclicInnerStrategy.POISSON`, because
-      accounting for random allocation assumes the add-or-remove-one adjacency
-      notion.
+      :attr:`~jax_privacy.execution_plan.SamplingStrategy.CYCLIC_POISSON`,
+      because accounting for other strategies assumes the add-or-remove-one
+      adjacency notion.
     column_normalize: Whether to column-normalize the strategy matrix. If True,
       each column of the realized strategy matrix is rescaled to have L2 norm
       1.0, which makes the mechanism invariant to the scale of `strategy`.
-    sub_strategy: How examples are assigned to the iterations they are eligible
-      for. Defaults to
-      :attr:`~jax_privacy.execution_plan.CyclicInnerStrategy.POISSON`. Use
-      :attr:`~jax_privacy.execution_plan.CyclicInnerStrategy.RANDOM_ALLOCATION`
-      for (cyclic) random allocation, which gives each example exactly
-      ``expected_participations`` participations.
+    sampling_strategy: The batch selection strategy to use. Defaults to
+      :attr:`~jax_privacy.execution_plan.SamplingStrategy.CYCLIC_POISSON`.
   """
 
   iterations: int
@@ -329,7 +313,7 @@ class BandMFConfig:
   truncated_batch_size: int | None = None
   num_examples: int | None = None
   column_normalize: bool = False
-  sub_strategy: CyclicInnerStrategy = CyclicInnerStrategy.POISSON
+  sampling_strategy: SamplingStrategy = SamplingStrategy.CYCLIC_POISSON
 
   def __post_init__(self):
     _validate.non_negative(
@@ -337,8 +321,13 @@ class BandMFConfig:
         l2_clip_norm=self.l2_clip_norm,
         normalize_by=self.normalize_by,
     )
+    if self.rescale_to_unit_norm:
+      _validate.finite(
+          context='l2_clip_norm must be finite when rescale_to_unit_norm=True.',
+          l2_clip_norm=self.l2_clip_norm,
+      )
     _validate.bounded_1d(self.strategy, self.iterations)
-    if self.sub_strategy == CyclicInnerStrategy.RANDOM_ALLOCATION:
+    if self.sampling_strategy == SamplingStrategy.CYCLIC_RANDOM_ALLOCATION:
       max_participations = math.ceil(self.iterations / self.num_bands)
     else:
       max_participations = self.iterations // self.num_bands
@@ -349,28 +338,26 @@ class BandMFConfig:
     )
     if self.noise_multiplier is not None:
       _validate.non_negative(noise_multiplier=self.noise_multiplier)
+      if self.noise_multiplier > 0:
+        _validate.finite(
+            context='Noise stddev scales with it when noise_multiplier > 0.',
+            l2_clip_norm=self.l2_clip_norm,
+        )
     if self.truncated_batch_size is not None:
       _validate.non_negative(truncated_batch_size=self.truncated_batch_size)
+      _validate.not_none(
+          context='Required when truncated_batch_size is set.',
+          num_examples=self.num_examples,
+      )
     if self.num_examples is not None:
       _validate.non_negative(num_examples=self.num_examples)
-    if self.truncated_batch_size is not None and self.num_examples is None:
-      raise ValueError('truncated_batch_size requires num_examples to be set.')
-    if self.sub_strategy == CyclicInnerStrategy.RANDOM_ALLOCATION:
-      _validate.is_int(
-          context=(
-              'If using RANDOM_ALLOCATION, expected_participations must be an'
-              ' integer.'
-          ),
-          expected_participations=self.expected_participations,
-      )
+    if self.sampling_strategy != SamplingStrategy.CYCLIC_POISSON:
       _validate.is_none(
-          context=(
-              'If using RANDOM_ALLOCATION, truncated_batch_size and '
-              'num_examples must be None.'
-          ),
+          context=f'Not supported with {self.sampling_strategy.name}.',
           truncated_batch_size=self.truncated_batch_size,
           num_examples=self.num_examples,
       )
+    _ = self.batch_selection_strategy
 
   @property
   def _max_column_norm(self) -> float:
@@ -430,43 +417,82 @@ class BandMFConfig:
       return batch_selection.PartitionType.EQUAL_SPLIT
     return batch_selection.PartitionType.INDEPENDENT
 
+  @property
+  def batch_selection_strategy(self) -> batch_selection.BatchSelectionStrategy:
+    """Returns the batch selection strategy for this configuration."""
+    t, e, b = self.iterations, self.expected_participations, self.num_bands
+    k = max(1, math.ceil(e))
+    q = e / k
+    match self.sampling_strategy:
+      case SamplingStrategy.CYCLIC_POISSON:
+        return batch_selection.CyclicPoissonSampling(
+            e * b / t, t, self.truncated_batch_size, b, self._partition_type
+        )
+      case SamplingStrategy.MIN_SEP_POISSON:
+        # Validation ensures 1 <= b <= t and e * b <= t, so denom >= max(e, 1).
+        denom = t - e * (b - 1)
+        assert denom >= max(e, 1)
+        return batch_selection.BMinSepSampling(e / denom, t, b)
+      case SamplingStrategy.CYCLIC_RANDOM_ALLOCATION:
+        # TODO: b/components/1686424 - Consider unifying PartitionType and
+        # SamplingStrategy, as INDEPENDENT here gives nested random allocation.
+        return batch_selection.RandomAllocationSampling(
+            k, t, b, partition_type=self._partition_type, sampling_prob=q
+        )
+      case SamplingStrategy.MIN_SEP_RANDOM_ALLOCATION:
+        return batch_selection.MinSepRandomAllocation(
+            k, t, b, random_rotation=True, sampling_prob=q
+        )
+    raise ValueError(f'Unsupported sampling_strategy: {self.sampling_strategy}')
+
   def _get_dp_event(self, sigma: float) -> dp_accounting.DpEvent:
     """Returns a DpEvent for the BandMF mechanism."""
-    if self.sub_strategy == CyclicInnerStrategy.RANDOM_ALLOCATION:
-      return accounting.random_allocation_bandmf_event(
-          noise_multiplier=sigma,
-          iterations=self.iterations,
-          num_bands=self.num_bands,
-          total_participations=int(self.expected_participations),
-      )
-    sampling_prob = (
-        self.expected_participations * self.num_bands / self.iterations
-    )
-    if self.truncated_batch_size:
-      group_size = self.num_examples // self.num_bands
-      return accounting.truncated_amplified_bandmf_event(
-          noise_multiplier=sigma,
-          iterations=self.iterations,
-          num_bands=self.num_bands,
-          largest_group_size=group_size,
-          sampling_prob=sampling_prob,
-          truncated_batch_size=self.truncated_batch_size,
-      )
-    else:
-      return accounting.amplified_bandmf_event(
-          noise_multiplier=sigma,
-          iterations=self.iterations,
-          num_bands=self.num_bands,
-          sampling_prob=sampling_prob,
-      )
+    if sigma == 0.0 or np.isinf(self.l2_clip_norm):
+      return dp_accounting.NonPrivateDpEvent()
+    match self.sampling_strategy:
+      case SamplingStrategy.CYCLIC_RANDOM_ALLOCATION:
+        if not float(self.expected_participations).is_integer():
+          return dp_accounting.UnsupportedDpEvent()
+        return accounting.random_allocation_bandmf_event(
+            noise_multiplier=sigma,
+            iterations=self.iterations,
+            num_bands=self.num_bands,
+            total_participations=int(self.expected_participations),
+        )
+      case SamplingStrategy.CYCLIC_POISSON:
+        sampling_prob = (
+            self.expected_participations * self.num_bands / self.iterations
+        )
+        if self.truncated_batch_size:
+          group_size = self.num_examples // self.num_bands
+          return accounting.truncated_amplified_bandmf_event(
+              noise_multiplier=sigma,
+              iterations=self.iterations,
+              num_bands=self.num_bands,
+              largest_group_size=group_size,
+              sampling_prob=sampling_prob,
+              truncated_batch_size=self.truncated_batch_size,
+          )
+        else:
+          return accounting.amplified_bandmf_event(
+              noise_multiplier=sigma,
+              iterations=self.iterations,
+              num_bands=self.num_bands,
+              sampling_prob=sampling_prob,
+          )
+      case (
+          SamplingStrategy.MIN_SEP_POISSON
+          | SamplingStrategy.MIN_SEP_RANDOM_ALLOCATION
+      ):
+        return dp_accounting.UnsupportedDpEvent()
+    raise ValueError(f'Unsupported sampling_strategy: {self.sampling_strategy}')
 
   def _check_calibrated(self) -> None:
     """Raises ValueError if noise_multiplier has not been set."""
-    if self.noise_multiplier is None:
-      raise ValueError(
-          'noise_multiplier is not set. Call calibrate() or provide'
-          ' noise_multiplier directly.'
-      )
+    _validate.not_none(
+        'Call calibrate() or provide noise_multiplier directly.',
+        noise_multiplier=self.noise_multiplier,
+    )
 
   def calibrate(
       self,
@@ -490,6 +516,10 @@ class BandMFConfig:
     Returns:
       A new BandMFConfig with calibrated ``noise_multiplier``.
     """
+    _validate.finite(
+        context='Cannot calibrate noise for unbounded sensitivity.',
+        l2_clip_norm=self.l2_clip_norm,
+    )
     noise_multiplier = dp_accounting.calibrate_dp_mechanism(
         make_fresh_accountant=lambda: accountant_fn(self._neighboring_relation),
         make_event_from_param=self._get_dp_event,
@@ -510,7 +540,8 @@ class BandMFConfig:
   ) -> BandMFConfig:
     """Returns a BandMFConfig with an RMSE-optimized strategy.
 
-    See ``BandMFConfig`` for the full list of keyword arguments.
+    Note that the strategy is optimized without accounting for privacy
+    amplification. See ``BandMFConfig`` for the full list of keyword arguments.
 
     Args:
       num_bands: The number of bands in the strategy matrix.
@@ -539,6 +570,8 @@ class BandMFConfig:
   def make(
       self,
       performance_flags: PerformanceFlags | None = None,
+      rng: np.random.Generator | int | None = None,
+      *,
       noise_seed: int | None = None,
   ) -> DPExecutionPlan:
     """Returns a DP execution plan for the given BandMF mechanism config.
@@ -547,10 +580,11 @@ class BandMFConfig:
       performance_flags: Optional performance flags that control implementation
         details such as ``dtype``, ``sharding``, and ``microbatching``. If
         ``None``, default values are used for all performance flags.
-      noise_seed: Optional seed for the random number generator used for noise
+      rng: Optional random seed or ``numpy.random.Generator`` used for noise
         addition. If ``None``, a fresh random seed is drawn; pass an explicit
-        seed for multi-host coordination or reproducible tests (and keep it
-        secret in production deployments).
+        seed or generator for deterministic runs (and keep it secret in
+        production deployments).
+      noise_seed: Deprecated; use ``rng`` instead.
 
     Returns:
       A DPExecutionPlan configured from this config and the given performance
@@ -562,8 +596,9 @@ class BandMFConfig:
     self._check_calibrated()
     if performance_flags is None:
       performance_flags = PerformanceFlags()
-    if noise_seed is None:
-      noise_seed = performance_flags.noise_seed
+    rng = _random.resolve_rng(rng, noise_seed=noise_seed)
+    if rng is None:
+      rng = performance_flags.noise_seed
 
     @functools.wraps(clipping.clipped_grad)
     def clipped_grad_transform(*args, **kwargs):
@@ -579,56 +614,46 @@ class BandMFConfig:
           keep_batch_dim=performance_flags.keep_batch_dim,
       )
 
-    if self.sub_strategy == CyclicInnerStrategy.RANDOM_ALLOCATION:
-      batch_selection_strategy = batch_selection.RandomAllocationSampling(
-          total_participations=int(self.expected_participations),
-          iterations=self.iterations,
-          cycle_length=self.num_bands,
-      )
-    else:
-      sampling_prob = (
-          self.expected_participations * self.num_bands / self.iterations
-      )
-      batch_selection_strategy = batch_selection.CyclicPoissonSampling(
-          sampling_prob=sampling_prob,
-          iterations=self.iterations,
-          cycle_length=self.num_bands,
-          truncated_batch_size=self.truncated_batch_size,
-          partition_type=self._partition_type,
-      )
-
-    max_column_norm = self._max_column_norm
-    column_normalize_for_n = self.iterations if self.column_normalize else None
-    # Keep closed-over Toeplitz coefficients uncommitted so shard_map in
-    # with_sharding_specs does not see AxisType.Auto constants; np.asarray
-    # strips any mesh sharding already attached to self.strategy.
-    with jax.set_mesh(None):
-      strategy = np.asarray(self.strategy, dtype=performance_flags.dtype)
-      noising_matrix = toeplitz.inverse_as_streaming_matrix(
-          strategy, column_normalize_for_n
-      )
-
-    query_sensitivity = clipped_grad_transform(lambda: None).sensitivity()
-
     dp_event = self._get_dp_event(self.noise_multiplier)
-
-    privatizer = noise_addition.matrix_factorization_privatizer(
-        noising_matrix,
-        stddev=float(
-            self.noise_multiplier * query_sensitivity * max_column_norm
-        ),
-        prng_key=noise_seed,
-        dtype=performance_flags.dtype,
-        intermediate_strategy=performance_flags.intermediate_strategy,
-    )
-    if performance_flags.param_specs is not None:
-      privatizer = sharding_utils.with_sharding_specs(
-          privatizer, performance_flags.param_specs
+    if self.noise_multiplier == 0.0:
+      # The matrix-factorization path below does not handle the noise-free
+      # case: when l2_clip_norm=inf the sensitivity is inf, so
+      # stddev = 0 * inf = nan and training diverges instead of adding zero
+      # noise as intended. Hence we use an identity privatizer, letting a
+      # noise-free BandMF config serve as a control in experiments.
+      privatizer = optax.identity()
+    else:
+      max_column_norm = self._max_column_norm
+      column_normalize_for_n = (
+          self.iterations if self.column_normalize else None
       )
+      # Keep closed-over Toeplitz coefficients uncommitted so shard_map in
+      # with_sharding_specs does not see AxisType.Auto constants; np.asarray
+      # strips any mesh sharding already attached to self.strategy.
+      with jax.set_mesh(None):
+        strategy = np.asarray(self.strategy, dtype=performance_flags.dtype)
+        noising_matrix = toeplitz.inverse_as_streaming_matrix(
+            strategy, column_normalize_for_n
+        )
+
+      query_sensitivity = clipped_grad_transform(lambda: None).sensitivity()
+      privatizer = noise_addition.matrix_factorization_privatizer(
+          noising_matrix,
+          stddev=float(
+              self.noise_multiplier * query_sensitivity * max_column_norm
+          ),
+          rng=rng,
+          dtype=performance_flags.dtype,
+          intermediate_strategy=performance_flags.intermediate_strategy,
+      )
+      if performance_flags.param_specs is not None:
+        privatizer = sharding_utils.with_sharding_specs(
+            privatizer, performance_flags.param_specs
+        )
 
     return DPExecutionPlan(
         clipped_grad=clipped_grad_transform,
-        batch_selection_strategy=batch_selection_strategy,
+        batch_selection_strategy=self.batch_selection_strategy,
         noise_addition_transform=privatizer,
         dp_event=dp_event,
         neighboring_relation=self._neighboring_relation,
@@ -653,10 +678,13 @@ class NonPrivateConfig:
   def make(
       self,
       performance_flags: PerformanceFlags | None = None,
+      rng: np.random.Generator | int | None = None,
+      *,
       noise_seed: int | None = None,
   ) -> DPExecutionPlan:
     """Returns a DPExecutionPlan configured for non-private training."""
-    del noise_seed
+    # Validates args and logs a deprecation warning if noise_seed is set.
+    _random.resolve_rng(rng, noise_seed=noise_seed)
     if performance_flags is None:
       performance_flags = PerformanceFlags()
 
