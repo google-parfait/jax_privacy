@@ -102,8 +102,8 @@ class AugmentedGradientTransformation(NamedTuple):
   pre_clipping_transform: Callable[[optax.OptState], PreClippingTransform]
 
 
-def _find_adaptive_state(state: optax.OptState) -> optax.Updates:
-  """Recursively searches for a recognized adaptive optimizer state."""
+def _search_adaptive_state(state: optax.OptState) -> optax.Updates | None:
+  """Recursively searches for a recognized adaptive state, or returns None."""
   # These are all adaptive optimizers where the square root of the second
   # moments of gradients is the appropriate scaling.
   if isinstance(state, optax.ScaleByAdamState):
@@ -118,10 +118,17 @@ def _find_adaptive_state(state: optax.OptState) -> optax.Updates:
   # If the state is a tuple/list (e.g., from optax.chain), search recursively.
   if isinstance(state, (tuple, list)):
     for sub_state in state:
-      result = _find_adaptive_state(sub_state)
+      result = _search_adaptive_state(sub_state)
       if result is not None:
         return result
+  return None
 
+
+def _find_adaptive_state(state: optax.OptState) -> optax.Updates:
+  """Returns the second-moment estimate from the first adaptive state found."""
+  result = _search_adaptive_state(state)
+  if result is not None:
+    return result
   raise ValueError(
       f'Could not find an adaptive optimizer state in {type(state)}.'
       ' scale_then_privatize requires an adaptive optimizer (e.g.,'
