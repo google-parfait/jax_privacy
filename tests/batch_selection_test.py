@@ -87,6 +87,9 @@ _INDEPENDENT = batch_selection.PartitionType.INDEPENDENT
 _MIN_SEP_STRATEGIES = [
     batch_selection.CyclicPoissonSampling(0.5, 30, cycle_length=3),
     batch_selection.BallsInBinsSampling(30, cycle_length=5),
+    batch_selection.BallsInBinsSampling(
+        30, cycle_length=5, truncated_batch_size=4
+    ),
     batch_selection.RandomAllocationSampling(4, 30, cycle_length=3),
     batch_selection.RandomAllocationSampling(4, 30, 3, sampling_prob=0.5),
     batch_selection.BMinSepSampling(0.2, 50, min_sep=2, warm_start=True),
@@ -100,6 +103,9 @@ _CYCLIC_PARTITION_STRATEGIES = [
     batch_selection.CyclicPoissonSampling(0.5, 20, None, 3, _INDEPENDENT),
     batch_selection.CyclicPoissonSampling(0.5, 20, None, 3, _EQUAL_SPLIT),
     batch_selection.BallsInBinsSampling(20, cycle_length=4),
+    batch_selection.BallsInBinsSampling(
+        20, cycle_length=4, truncated_batch_size=4
+    ),
     batch_selection.RandomAllocationSampling(4, 20, 3, _INDEPENDENT),
     batch_selection.RandomAllocationSampling(4, 20, 3, _EQUAL_SPLIT),
 ]
@@ -137,6 +143,12 @@ _SUBSAMPLED_K_STRATEGIES = [
 _TRUNCATED_STRATEGIES = [
     batch_selection.CyclicPoissonSampling(0.5, 50, truncated_batch_size=4),
     batch_selection.CyclicPoissonSampling(0.5, 50, 4, cycle_length=3),
+    batch_selection.BallsInBinsSampling(
+        50, cycle_length=3, truncated_batch_size=4
+    ),
+    batch_selection.BallsInBinsSampling(
+        10, cycle_length=3, truncated_batch_size=0
+    ),
     batch_selection.BMinSepSampling(0.5, 50, 2, truncated_batch_size=4),
 ]
 
@@ -277,6 +289,57 @@ class BatchSelectionTest(parameterized.TestCase):
     """Batches never exceed truncated_batch_size when set."""
     batches = list(strategy.batch_iterator(100, rng=0))
     _check_batch_sizes_equal(batches, 0, strategy.truncated_batch_size)
+
+  def test_balls_in_bins_truncation_reuses_truncated_groups(self):
+    """Truncated balls-in-bins truncates each bin once and reuses it."""
+    cycle_length = 3
+    truncated_batch_size = 4
+    num_examples = 50
+    strategy = batch_selection.BallsInBinsSampling(
+        iterations=15,
+        cycle_length=cycle_length,
+        truncated_batch_size=truncated_batch_size,
+    )
+    batches = list(strategy.batch_iterator(num_examples, rng=0))
+    _check_batch_sizes_equal(batches, 0, truncated_batch_size)
+    _check_no_repeated_indices(batches[:cycle_length])
+    _check_cyclic_property(batches, cycle_length)
+    self.assertLess(sum(len(b) for b in batches[:cycle_length]), num_examples)
+    for i in range(cycle_length, len(batches)):
+      np.testing.assert_array_equal(batches[i], batches[i - cycle_length])
+
+  @parameterized.parameters(1, 3)
+  def test_balls_in_bins_truncation_is_uniform_across_examples(
+      self, cycle_length
+  ):
+    """Truncation selects uniformly across examples regardless of bin count."""
+    num_examples = 12
+    truncated_batch_size = 2
+    strategy = batch_selection.BallsInBinsSampling(
+        iterations=cycle_length,
+        cycle_length=cycle_length,
+        truncated_batch_size=truncated_batch_size,
+    )
+    included = np.zeros(num_examples, dtype=np.int64)
+    num_trials = 3000
+    rng = np.random.default_rng(0)
+    for _ in range(num_trials):
+      batches = list(strategy.batch_iterator(num_examples, rng=rng))
+      included += np.bincount(np.concatenate(batches), minlength=num_examples)
+    freqs = included / num_trials
+    self.assertGreater(freqs.mean(), 0.0)
+    self.assertLess(freqs.mean(), 1.0)
+    np.testing.assert_allclose(freqs, freqs.mean(), atol=0.04)
+
+  @parameterized.parameters(
+      {'iterations': -1},
+      {'cycle_length': 0},
+      {'truncated_batch_size': -1},
+  )
+  def test_balls_in_bins_sampling_validation(self, **kwargs):
+    defaults = {'iterations': 10, 'cycle_length': 3}
+    with self.assertRaisesRegex(ValueError, 'Expected'):
+      batch_selection.BallsInBinsSampling(**(defaults | kwargs))
 
   @parameterized.parameters(
       batch_selection.CyclicPoissonSampling(0.1, 2000),

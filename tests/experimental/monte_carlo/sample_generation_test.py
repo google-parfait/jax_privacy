@@ -295,6 +295,20 @@ class SampleGenerationTest(parameterized.TestCase):
           strategy, 1.0, np.array([1.0]), mode_scale=2.0
       )
 
+  def test_balls_in_bins_rejects_truncation(self):
+    strategy = batch_selection.BallsInBinsSampling(
+        cycle_length=2, iterations=4, truncated_batch_size=4
+    )
+    c_col = np.array([1.0, 0.5])
+    with self.assertRaisesRegex(ValueError, 'truncation'):
+      sample_generation.balls_in_bins_modes(strategy, c_col)
+    with self.assertRaisesRegex(ValueError, 'truncation'):
+      sample_generation.generate_sample(strategy, 1.0, c_col)
+    with self.assertRaisesRegex(ValueError, 'truncation'):
+      sample_generation.compute_privacy_loss(
+          strategy, np.zeros((4, 1)), 1.0, c_col
+      )
+
   @parameterized.parameters(
       (
           True,
