@@ -35,10 +35,10 @@ The format is based on https://keepachangelog.com/en/1.1.0/
 
 ### Fixed
 
--   **Citation and install docs**: `CITATION.cff` now reports version 2.4.0
-    (released 2026-11-06) instead of 1.1.0, matching `pyproject.toml` and
-    the README software citation. Installation docs no longer describe PyPI
-    as "version 1.0 or 2.0".
+-   **Citation and install docs**: `CITATION.cff` now reports version 2.5.0
+    (released 2026-11-17) instead of 1.1.0, matching `pyproject.toml` and
+    the README software citation. Installation docs mention the current PyPI
+    release.
 
 ## [2.5.0] - 2026-11-17
 

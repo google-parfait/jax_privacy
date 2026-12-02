@@ -56,6 +56,6 @@ authors:
 - family-names: "Stanforth"
   given-names: "Robert"
 title: "JAX-Privacy"
-version: 2.4.0
-date-released: 2026-11-06
+version: 2.5.0
+date-released: 2026-11-17
 url: "https://github.com/google-parfait/jax_privacy"
