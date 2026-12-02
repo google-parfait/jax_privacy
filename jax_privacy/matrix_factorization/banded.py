@@ -111,11 +111,10 @@ class ColumnNormalizedBanded:
       A ColumnNormalizedBanded object.
     """
     # Fichtenberger et al. Algorithm 1: ratios[0] = 1 and
-    # ratios[k] = (2k-1)/(2k) for k >= 1. Skip k=0 so we do not divide by zero.
-    k = np.arange(bands, dtype=np.float64)
-    ratios = np.ones(bands, dtype=np.float64)
-    np.divide(2 * k[1:] - 1, 2 * k[1:], out=ratios[1:])
-    coefs = np.cumprod(ratios)
+    # ratios[k] = (2k-1)/(2k) for k >= 1. Start k at 1 so we do not divide
+    # by zero, and avoid in-place updates.
+    k = np.arange(1, bands, dtype=np.float64)
+    coefs = np.cumprod(np.append(1.0, (2 * k - 1) / (2 * k)))
     return ColumnNormalizedBanded.from_banded_toeplitz(n, coefs)
 
   def materialize(self) -> jnp.ndarray:
