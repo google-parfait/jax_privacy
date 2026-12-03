@@ -33,6 +33,13 @@ The format is based on https://keepachangelog.com/en/1.1.0/
     slightly below `l2_clip_norm`, so `grad_norms > l2_clip_norm` slightly
     undercounts clipped examples.
 
+### Fixed
+
+-   **Citation and install docs**: `CITATION.cff` now reports version 2.5.0
+    (released 2026-11-17) instead of 1.1.0, matching `pyproject.toml` and
+    the README software citation. Installation docs mention the current PyPI
+    release.
+
 ## [2.5.0] - 2026-11-17
 
 ### Added
