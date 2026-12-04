@@ -48,40 +48,30 @@ PrecompiledFuture: TypeAlias = concurrent.futures.Future[jax.stages.Compiled]
 # Shared thread pool for background ahead-of-time compilation.
 _COMPILE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
-# JAX config flag that lowers large closed-over constants as arguments to the
-# compiled executable instead of baking them into the HLO as literals.
-_SIMPLIFIED_JAXPR_CONSTANTS_FLAG = "jax_use_simplified_jaxpr_constants"
+# JAX config flag that controls the maximum size (in bytes) of closed-over
+# constants embedded in the lowered HLO; larger constants are hoisted as
+# arguments to the compiled executable.
 _EMBEDDED_CONSTANTS_MAX_BYTES_FLAG = "jax_embedded_constants_max_bytes"
 
 
 @contextlib.contextmanager
 def hoist_closed_over_constants():
-  """Lowers large closed-over constants as arguments rather than HLO literals.
+  """Lowers closed-over constants as arguments rather than HLO literals.
 
   DP fine-tuning loss functions typically close over a large frozen base model
-  (this is the documented :class:`~jax_privacy.training.LossFn` contract). By
-  default JAX materializes such closed-over arrays into the compiled HLO as
-  constants, which inflates compilation time and peak memory, discards input
-  sharding, and can OOM for large models. Enabling
-  ``jax_use_simplified_jaxpr_constants`` instead hoists them into the compiled
-  executable's signature as regular arguments.
+  (this is the documented :class:`~jax_privacy.training.LossFn` contract).
+  Materializing closed-over arrays into the compiled HLO as constants inflates
+  compilation time and peak memory, discards input sharding, and can OOM for
+  large models. Setting ``jax_embedded_constants_max_bytes`` to ``0`` hoists
+  non-scalar closed-over constants into the compiled executable's signature as
+  regular arguments.
   """
-  previous = getattr(jax.config, _SIMPLIFIED_JAXPR_CONSTANTS_FLAG)
   previous_max_bytes = getattr(jax.config, _EMBEDDED_CONSTANTS_MAX_BYTES_FLAG)
-  # LoweringParameters evaluates its default hoist_constants_as_args=False once
-  # at import time, so Traced.lower() ignores the runtime config flag unless the
-  # dataclass __init__ defaults are also updated.
-  init_fn = jax.interpreters.mlir.LoweringParameters.__init__
-  previous_defaults = getattr(init_fn, "__defaults__")
-  jax.config.update(_SIMPLIFIED_JAXPR_CONSTANTS_FLAG, True)
   jax.config.update(_EMBEDDED_CONSTANTS_MAX_BYTES_FLAG, 0)
-  setattr(init_fn, "__defaults__", (*previous_defaults[:-1], True))
   try:
     yield
   finally:
-    setattr(init_fn, "__defaults__", previous_defaults)
     jax.config.update(_EMBEDDED_CONSTANTS_MAX_BYTES_FLAG, previous_max_bytes)
-    jax.config.update(_SIMPLIFIED_JAXPR_CONSTANTS_FLAG, previous)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
