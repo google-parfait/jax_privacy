@@ -33,6 +33,13 @@ The format is based on https://keepachangelog.com/en/1.1.0/
     slightly below `l2_clip_norm`, so `grad_norms > l2_clip_norm` slightly
     undercounts clipped examples.
 
+### Fixed
+
+-   **`ColumnNormalizedBanded.default`**: Compute Fichtenberger Algorithm 1
+    ratios without dividing by zero at ``k=0`` (previously ``ratios[0]``
+    was ``-inf`` then overwritten, emitting a ``RuntimeWarning`` on every
+    call).
+
 ## [2.5.0] - 2026-11-17
 
 ### Added
