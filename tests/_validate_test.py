@@ -16,6 +16,7 @@ from absl.testing import absltest
 from absl.testing import parameterized
 import jax
 from jax_privacy import _validate
+import numpy as np
 
 
 class ValidateTest(parameterized.TestCase):
@@ -107,6 +108,39 @@ class ValidateTest(parameterized.TestCase):
         r' x=\(2, 3\), y=\(2, 2\)',
     ):
       _validate.same_shape(x=jax.numpy.zeros((2, 3)), y=jax.numpy.zeros((2, 2)))
+
+  @parameterized.parameters(
+      (np.int64, 0),
+      (np.int32, 2**30),
+      (np.int8, -100),  # The id range overflows int8 when shifted.
+      (np.uint8, 0),
+      (np.int64, -(2**62)),
+  )
+  def test_unique_edge_pairs(self, dtype, offset):
+    examples = np.array([0, 0, 1, 1, 2, 100], dtype=np.int64) + offset
+    users = np.array([0, 1, 0, 1, 1, 27], dtype=np.int64) + offset
+    examples, users = examples.astype(dtype), users.astype(dtype)
+    _validate.unique_edge_pairs(examples, users)
+    with self.assertRaisesRegex(ValueError, 'Duplicate'):
+      _validate.unique_edge_pairs(
+          np.append(examples, examples[3]), np.append(users, users[3])
+      )
+
+  @parameterized.parameters(
+      ([0, 1], [0, 1], False),
+      ([0, 0], [1, 1], True),
+      ([0, 1], [1, 0], False),
+      ([0, 2**40, 2**40], [-(2**40), 5, 5], True),  # Pair encoding overflows.
+      ([0, 2**40, 2**40], [-(2**40), 5, 6], False),
+      ([0.5, 0.5], [1.0, 1.0], True),  # Non-integer ids.
+  )
+  def test_unique_edge_pairs_edge_cases(self, examples, users, has_duplicate):
+    examples, users = np.array(examples), np.array(users)
+    if has_duplicate:
+      with self.assertRaisesRegex(ValueError, 'Duplicate'):
+        _validate.unique_edge_pairs(examples, users)
+    else:
+      _validate.unique_edge_pairs(examples, users)
 
   def test_jitted(self):
     _validate.jitted(False)
