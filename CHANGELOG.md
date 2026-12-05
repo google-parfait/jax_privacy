@@ -33,6 +33,15 @@ The format is based on https://keepachangelog.com/en/1.1.0/
     slightly below `l2_clip_norm`, so `grad_norms > l2_clip_norm` slightly
     undercounts clipped examples.
 
+### Fixed
+
+-   **BLT optimizer accuracy tests in CI**: The Mathias-bound
+    `test_optimize_single_participation_near_optimal` table is now fully
+    parameterized (Hypothesis `max_examples=10` previously skipped 7 of 17
+    rows, including two `rtol=1.05` cases), and the golden / near-optimal
+    optimizer tests run in GitHub Actions. The rest of
+    `buffered_toeplitz_test.py` remains ignored due to timeouts.
+
 ## [2.5.0] - 2026-11-17
 
 ### Added
