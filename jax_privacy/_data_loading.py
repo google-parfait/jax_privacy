@@ -32,6 +32,9 @@ import optax
 PyTree: TypeAlias = Any
 BatchAndPadding: TypeAlias = tuple[optax.ArrayTree, jax.Array]
 
+# Shared thread pool for parallel MapDataset element reads across calls.
+_LOAD_POOL = concurrent.futures.ThreadPoolExecutor()
+
 
 def is_map_dataset(dataset: Any) -> bool:
   """Returns whether ``dataset`` is a PyGrain MapDataset or data source."""
@@ -144,7 +147,7 @@ def _zero_leaf(x: Any) -> np.ndarray:
   return np.zeros(x.shape, dtype=x.dtype)
 
 
-def _prepare_dataset(
+def prepare_dataset(
     dataset: Any, padding_example: Any = None
 ) -> tuple[int, Any]:
   """Validates dataset across hosts, returning (num_examples, pad_example)."""
@@ -158,6 +161,27 @@ def _prepare_dataset(
   num_examples = _validate.batched(dataset, padding_example)
   _validate.equal_across_hosts(dataset=jax.tree.map(lambda x: x[0], dataset))
   return num_examples, padding_example
+
+
+def load_batch(
+    dataset: Any,
+    indices: np.ndarray,
+    *,
+    padding_example: Any,
+    sharding: jax.sharding.NamedSharding | None = None,
+    executor: concurrent.futures.Executor = _LOAD_POOL,
+) -> BatchAndPadding:
+  """Loads a (batch, is_padding_example) pair from a PyTree or MapDataset."""
+  if not is_map_dataset(dataset):
+    return _read_pytree_batch(indices, dataset, sharding)
+  if padding_example is None:
+    raise ValueError("padding_example is required for MapDataset.")
+  padding_element = jax.tree.map(_zero_leaf, padding_example)
+  # TODO: Skip or zero out MapDataset elements whose structure,
+  # shape, or dtype does not match padding_example, and document this as a
+  # formal guarantee.
+  get_element = lambda idx: padding_element if idx == -1 else dataset[idx]
+  return _read_batch(indices, get_element, sharding, executor)
 
 
 def batch_iterator(
@@ -204,19 +228,10 @@ def batch_iterator(
   Yields:
     ``(batch, is_padding_example)`` pairs on device.
   """
-  num_examples, padding_example = _prepare_dataset(dataset, padding_example)
+  num_examples, padding_example = prepare_dataset(dataset, padding_example)
   index_iterator = strategy.batch_iterator(num_examples, rng=rng)
   # ThreadPoolExecutor is lazy and spawns zero threads for PyTrees.
   with concurrent.futures.ThreadPoolExecutor(max_workers) as executor:
-    if is_map_dataset(dataset):
-      padding_element = jax.tree.map(_zero_leaf, padding_example)
-      # TODO: Skip or zero out MapDataset elements whose structure,
-      # shape, or dtype does not match padding_example, and document this as a
-      # formal guarantee.
-      get_element = lambda idx: padding_element if idx == -1 else dataset[idx]
-      read_fn = lambda idx: _read_batch(idx, get_element, sharding, executor)
-    else:
-      read_fn = lambda idx: _read_pytree_batch(idx, dataset, sharding)
     # Fast-forward the index iterator to initial_step when resuming from a
     # checkpoint, without materializing or transferring skipped batches.
     # TODO: Investigate stateful iterator instead of rng replay.
@@ -224,4 +239,10 @@ def batch_iterator(
       indices = batch_selection.pad_to_multiple_of(
           indices, pad_to_multiple_of, microbatch_size=microbatch_size
       )
-      yield read_fn(indices)
+      yield load_batch(
+          dataset,
+          indices,
+          padding_example=padding_example,
+          sharding=sharding,
+          executor=executor,
+      )
