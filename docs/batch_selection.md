@@ -121,12 +121,12 @@ For supported combinations, the accounting approach is noted as **PLD**,
 | Strategy | jax_privacy class | DP-SGD | DP-MF | Accounting | Key papers |
 |---|---|---|---|---|---|
 | Poisson sampling | {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` (cycle_length=1) | ✅ | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`) | PLD via {func}`~jax_privacy.accounting.dpsgd_event` / {func}`~jax_privacy.accounting.amplified_bandmf_event` | [Abadi+ 2016](#abadi-2016), [Mironov+ 2019](#mironov-2019), [Liew+ 2022](#liew-2022) |
-| Cyclic Poisson (BandMF) | {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` (cycle_length > 1) | N/A | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`) | PLD via {func}`~jax_privacy.accounting.amplified_bandmf_event` | [Choquette-Choo+ 2023](#choquette-choo-2023), [McKenna 2024](#mckenna-2024) |
+| Cyclic Poisson (BandMF) | {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` (cycle_length > 1) | N/A | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`); ✅ single-epoch via {class}`~jax_privacy.execution_plan.BLTConfig` (`POISSON_SINGLE_EPOCH`) | PLD via {func}`~jax_privacy.accounting.amplified_bandmf_event` | [Choquette-Choo+ 2023](#choquette-choo-2023), [McKenna 2024](#mckenna-2024) |
 | Truncated Poisson | {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` (truncated_batch_size set) | ✅ | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`) | PLD via {func}`~jax_privacy.accounting.truncated_dpsgd_event` / {func}`~jax_privacy.accounting.truncated_amplified_bandmf_event` | [Chua+ 2024a](#chua-2024a), [Ganesh 2025](#ganesh-2025) |
-| Fixed-order + multi-epoch | {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` (sampling_prob=1) | N/A | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`) | PLD via {func}`~jax_privacy.accounting.amplified_bandmf_event` | [Choquette-Choo+ 2022](#choquette-choo-2022) |
+| Fixed-order + multi-epoch | {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` (sampling_prob=1) | N/A | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`); ✅ unamplified via {class}`~jax_privacy.execution_plan.BLTConfig` (`FIXED_ORDER`) | PLD via {func}`~jax_privacy.accounting.amplified_bandmf_event` | [Choquette-Choo+ 2022](#choquette-choo-2022) |
 | Fixed-size (with replacement) | {class}`~jax_privacy.batch_selection.FixedBatchSampling` (replace=True) | ✅ | ❓ | DpEvent created but no accountant support | [Balle+ 2018](#balle-2018) |
 | Fixed-size (without replacement) | {class}`~jax_privacy.batch_selection.FixedBatchSampling` (replace=False) | ✅ | ❓ | RDP via {func}`~jax_privacy.accounting.fixed_dpsgd_event` | [Balle+ 2018](#balle-2018) |
-| Balls-in-bins | {class}`~jax_privacy.batch_selection.BallsInBinsSampling` | 📄 | ✅ (MC) | PLD for $k=1$ via {func}`~jax_privacy.accounting.random_allocation_dpsgd_event`; MC for DP-MF via `balls_in_bins_accounting.py` | [Choquette-Choo+ 2024](#choquette-choo-2024), [Chua+ 2024b](#chua-2024b) |
+| Balls-in-bins | {class}`~jax_privacy.batch_selection.BallsInBinsSampling` | 📄 | ✅ (MC); ✅ unamplified via {class}`~jax_privacy.execution_plan.BLTConfig` (`BALLS_IN_BINS`) | PLD for $k=1$ via {func}`~jax_privacy.accounting.random_allocation_dpsgd_event`; MC for DP-MF via `balls_in_bins_accounting.py` | [Choquette-Choo+ 2024](#choquette-choo-2024), [Chua+ 2024b](#chua-2024b) |
 | Random allocation ($k$-out-of-$t$), a.k.a. Balanced Iteration Subsampling (BIS) | {class}`~jax_privacy.batch_selection.RandomAllocationSampling` (cycle_length=1) | ✅ | 📄 | PLD via {func}`~jax_privacy.accounting.random_allocation_dpsgd_event` | [Feldman+ 2025](#feldman-2025), [Dong+ 2025](#dong-2025), [Dong+ 2026b](#dong-2026b), [Schuchardt+ 2026](#schuchardt-2026), [Feldman+ 2026](#feldman-2026) |
 | Cyclic random allocation (BandMF) | {class}`~jax_privacy.batch_selection.RandomAllocationSampling` (cycle_length > 1) | N/A | ✅ (Tier 2 via {class}`~jax_privacy.execution_plan.BandMFConfig`) | PLD via {func}`~jax_privacy.accounting.random_allocation_bandmf_event` | [Choquette-Choo+ 2023](#choquette-choo-2023), [Feldman+ 2025](#feldman-2025), [Feldman+ 2026](#feldman-2026) |
 | $b$-min-sep ($b > 1$) | {class}`~jax_privacy.batch_selection.BMinSepSampling` | 📄 | ✅ (MC) | MC via {func}`experimental.monte_carlo <jax_privacy.experimental.monte_carlo.sample_generation.generate_sample>` | [Dong+ 2026a](#dong-2026a) |
@@ -151,7 +151,9 @@ For supported combinations, the accounting approach is noted as **PLD**,
     {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` with
     `partition_type=INDEPENDENT` and `sampling_prob=1` (included as an alias
     for better discoverability). It has an example of Monte Carlo accounting
-    with DP-MF, but no PLD/RDP accounting. The near-exact privacy
+    with DP-MF, but no amplified PLD/RDP accounting (the unamplified
+    accounting of {class}`~jax_privacy.execution_plan.BLTConfig` applies; see
+    observation 6). The near-exact privacy
     amplification framework of
     [Choquette-Choo+ 2024](#choquette-choo-2024)
     provides the theoretical foundation.
@@ -178,7 +180,31 @@ For supported combinations, the accounting approach is noted as **PLD**,
     ([Chua+ 2024a](#chua-2024a)). It can be parameterized via
     {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` with
     `partition_type=EQUAL_SPLIT`, but has no accounting support. Use Poisson
-    or truncated Poisson sampling instead.
+    or truncated Poisson sampling instead. (Shuffling *once* and repeating the
+    same order every epoch does admit unamplified accounting with a matrix
+    mechanism calibrated to the resulting minimum separation; see observation
+    6.)
+
+6.  **Buffered Linear Toeplitz (BLT) mechanisms** use a dense (non-banded)
+    strategy matrix, so the amplified analyses above, which require a strategy
+    matrix banded within the cycle length, do not apply in general.
+    {class}`~jax_privacy.execution_plan.BLTConfig` therefore supports the
+    strategies in {class}`~jax_privacy.execution_plan.BLTSamplingStrategy`:
+    fixed-order multi-epoch shuffling (`FIXED_ORDER`) and balls-in-bins
+    (`BALLS_IN_BINS`) with unamplified accounting (each example participates
+    at most `ceil(iterations / min_sep)` times, at least `min_sep` iterations
+    apart, so the mechanism is a single Gaussian mechanism given the batch
+    assignment), and single-epoch Poisson sampling
+    (`POISSON_SINGLE_EPOCH`), where every lower-triangular strategy matrix is
+    trivially banded, with amplified PLD accounting via
+    {func}`~jax_privacy.accounting.amplified_bandmf_event`. The Monte Carlo
+    balls-in-bins accounting of [Choquette-Choo+ 2024](#choquette-choo-2024)
+    in {mod}`~jax_privacy.experimental.monte_carlo` also supports dense
+    Toeplitz strategy matrices, and so gives tighter (amplified) privacy
+    estimates for BLT with `BALLS_IN_BINS`. Construct these configs with
+    {meth}`~jax_privacy.execution_plan.BLTConfig.default` (`FIXED_ORDER` and
+    `BALLS_IN_BINS`) or
+    {meth}`~jax_privacy.execution_plan.BLTConfig.poisson_single_epoch`.
 
 ---
 
@@ -700,3 +726,10 @@ integration:
     [Dong+ 2026b](#dong-2026b) provides a Monte Carlo accounting scheme for
     $k \ge 1$ that could be added to jax_privacy's Monte Carlo estimation
     libraries.
+
+*   **Amplified multi-epoch BLT**: Closed-form amplified accounting for BLT
+    with `BALLS_IN_BINS` (multi-epoch) is not available, since the strategy
+    matrix is not banded. Monte Carlo accounting
+    ([Choquette-Choo+ 2024](#choquette-choo-2024)) already supports this
+    setting; a calibration helper wrapping it for
+    {class}`~jax_privacy.execution_plan.BLTConfig` would make it easier to use.

@@ -20,6 +20,17 @@ The format is based on https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+### Added
+
+-   **[`BLTConfig`](https://jax-privacy.readthedocs.io/en/latest/_autosummary_output/jax_privacy.execution_plan.html)**:
+    Added an execution plan config for Buffered Linear Toeplitz (BLT) streaming
+    matrix factorization, which needs only `len(buf_decay)` noise state
+    buffers. `BLTConfig.default` optimizes the BLT strategy for fixed-order
+    shuffling or balls-in-bins sampling (chosen with `BLTSamplingStrategy`)
+    with unamplified accounting, and `BLTConfig.poisson_single_epoch` for
+    single-epoch Poisson sampling with amplified accounting. See
+    [Batch Selection Strategies](https://jax-privacy.readthedocs.io/en/latest/batch_selection.html#summary-table).
+
 ### Changed
 
 -   **`clipped_grad` `aux.grad_norms` now reports post-`pre_clipping_transform`
