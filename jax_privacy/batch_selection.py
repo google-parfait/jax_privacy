@@ -78,7 +78,6 @@ Design Note (public vs. non-public information):
 import abc
 import dataclasses
 import enum
-import itertools
 import math
 from typing import Iterator
 
@@ -827,27 +826,39 @@ class UserSelectionStrategy:
     # Group example indices by user once to avoid an O(n) scan per user.
     order = np.argsort(inverse, kind='stable').astype(dtype, copy=False)
     counts = np.bincount(inverse, minlength=num_users)
-    grouped_examples = np.split(order, np.cumsum(counts)[:-1])
-
-    def create_user_generator(user_id):
-      owned_examples = grouped_examples[user_id]
-      if self.shuffle_per_user:
-        owned_examples = owned_examples.copy()
-        rng.shuffle(owned_examples)
-      return itertools.cycle(owned_examples.tolist())
-
-    user_generators = [create_user_generator(i) for i in range(num_users)]
+    offsets = np.cumsum(counts) - counts
+    if self.shuffle_per_user:
+      for start, count in zip(offsets.tolist(), counts.tolist()):
+        rng.shuffle(order[start : start + count])
 
     examples_per_user = self.examples_per_user_per_batch or 1
-
-    def get_user_batch(user_id):
-      generator = user_generators[user_id]
-      sample = itertools.islice(generator, examples_per_user)
-      return np.array(list(sample), dtype=dtype)
+    columns = np.arange(examples_per_user)
+    # Number of examples already handed out for each user. A user's examples
+    # are used cyclically, so entry j of its next batch is owned example
+    # ``(cursor + j) % count``.
+    cursor = np.zeros(num_users, dtype=np.int64)
 
     for user_batch in self.base_strategy.batch_iterator(num_users, rng):
-      batch = np.array([get_user_batch(uid) for uid in user_batch], dtype=dtype)
-      yield batch.reshape((-1, examples_per_user))
+      users = np.asarray(user_batch, dtype=np.int64)
+      # If a user appears several times in a batch, its later rows continue
+      # where the earlier ones stopped.
+      start = cursor[users] + _occurrence_rank(users) * examples_per_user
+      position = (start[:, np.newaxis] + columns) % counts[users, np.newaxis]
+      np.add.at(cursor, users, examples_per_user)
+      yield order[offsets[users, np.newaxis] + position]
+
+
+def _occurrence_rank(values: np.ndarray) -> np.ndarray:
+  """Returns, for each entry, how many equal entries precede it."""
+  by_value = np.argsort(values, kind='stable')
+  sorted_values = values[by_value]
+  positions = np.arange(values.size)
+  group_start = np.where(
+      np.r_[True, sorted_values[1:] != sorted_values[:-1]], positions, 0
+  )
+  rank = np.empty(values.size, dtype=np.int64)
+  rank[by_value] = positions - np.maximum.accumulate(group_start)
+  return rank
 
 
 # Re-export multi-owner functionality from _multi_owner submodule.
