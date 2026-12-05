@@ -217,6 +217,11 @@ def balls_in_bins_modes(
       ``(strategy.cycle_length - strategy.iterations) / strategy.cycle_length``
       and the other modes each with probability ``1 / strategy.cycle_length``.
   """
+  _validate.is_none(
+      'Monte Carlo accounting for balls-in-bins sampling does not support '
+      'truncation (yet).',
+      truncated_batch_size=strategy.truncated_batch_size,
+  )
   _validate_c_col(c_col)
   return _all_balls_in_bins_modes(
       strategy.iterations,
@@ -583,6 +588,11 @@ def generate_sample(
         'Monte Carlo accounting for balls-in-bins sampling does not support '
         'truncation (yet), so dataset_size should not be set.',
         dataset_size=dataset_size,
+    )
+    _validate.is_none(
+        'Monte Carlo accounting for balls-in-bins sampling does not support '
+        'truncation (yet).',
+        truncated_batch_size=strategy.truncated_batch_size,
     )
     mode = _sample_balls_in_bins_modes(
         iterations=strategy.iterations,
@@ -974,6 +984,11 @@ def compute_privacy_loss(
     raise ValueError('mode_scale is only supported for balls-in-bins sampling.')
   if isinstance(strategy, batch_selection.BallsInBinsSampling):
     _validate.is_none('aux must be None for balls-in-bins sampling.', aux=aux)
+    _validate.is_none(
+        'Monte Carlo accounting for balls-in-bins sampling does not support '
+        'truncation (yet).',
+        truncated_batch_size=strategy.truncated_batch_size,
+    )
     return _compute_balls_in_bins_privacy_loss(
         epoch_length=strategy.cycle_length,
         sample=sample,

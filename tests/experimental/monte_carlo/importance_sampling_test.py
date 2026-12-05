@@ -141,6 +141,13 @@ class KappaTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, "only supported for balls-in-bins"):
       importance_sampling.compute_kappa(strategy, _NOISE_MULTIPLIER, _C_COL)
 
+  def test_rejects_truncated_balls_in_bins(self):
+    strategy = batch_selection.BallsInBinsSampling(
+        cycle_length=2, iterations=4, truncated_batch_size=4
+    )
+    with self.assertRaisesRegex(ValueError, "truncation"):
+      importance_sampling.compute_kappa(strategy, _NOISE_MULTIPLIER, _C_COL)
+
 
 class ReverseDivergenceBoundTest(parameterized.TestCase):
 

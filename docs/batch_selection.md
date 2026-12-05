@@ -147,10 +147,13 @@ For supported combinations, the accounting approach is noted as **PLD**,
     accounting, meaning `get_true_positive_rates` and
     `get_gdp_parameter_estimate` are available.
 
-2.  **Balls-in-bins** is a special case of
+2.  **Balls-in-bins** without truncation is a special case of
     {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` with
-    `partition_type=INDEPENDENT` and `sampling_prob=1` (included as an alias
-    for better discoverability). It has an example of Monte Carlo accounting
+    `partition_type=INDEPENDENT` and `sampling_prob=1` (with truncation,
+    {class}`~jax_privacy.batch_selection.BallsInBinsSampling` truncates each
+    bin once and reuses it across cycles, whereas
+    {class}`~jax_privacy.batch_selection.CyclicPoissonSampling` truncates
+    independently in each round). It has an example of Monte Carlo accounting
     with DP-MF, but no PLD/RDP accounting. The near-exact privacy
     amplification framework of
     [Choquette-Choo+ 2024](#choquette-choo-2024)

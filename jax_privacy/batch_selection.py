@@ -362,31 +362,44 @@ class CyclicPoissonSampling(BatchSelectionStrategy):
 
 @dataclasses.dataclass(frozen=True)
 class BallsInBinsSampling(BatchSelectionStrategy):
-  """Implements balls-in-bins sampling.
+  """Implements balls-in-bins sampling, optionally with batch truncation.
 
   In balls-in-bins, each example is independently assigned a 'bin' from 0 to
   ``cycle_length - 1`` uniformly at random, and then appears in all rounds ``i``
-  such that ``i % cycle_length == bin``. See https://arxiv.org/abs/2410.06266
-  and https://arxiv.org/abs/2412.16802 for more details.
+  such that ``i % cycle_length == bin``. If ``truncated_batch_size`` is set,
+  each bin exceeding ``truncated_batch_size`` is truncated once uniformly at
+  random so that the same truncated bin is reused across all cycles. See
+  https://arxiv.org/abs/2410.06266 and https://arxiv.org/abs/2412.16802 for
+  more details.
 
   Formal guarantees of the ``batch_iterator``:
     - All batches consist of indices in the range ``[0, num_examples)``.
-    - Each example appears in all batches with index ``i`` such that
-      ``i % cycle_length == j``, with ``j`` chosen uniformly at random
-      independently for each example, and in no other batches.
+    - Without truncation, each example appears in all batches with index ``i``
+      such that ``i % cycle_length == j``, with ``j`` chosen uniformly at
+      random independently for each example, and in no other batches.
+    - With truncation, if more than ``truncated_batch_size`` examples are
+      assigned to bin ``j``, ``truncated_batch_size`` of them are selected
+      uniformly at random once and reused in every batch with index ``i`` such
+      that ``i % cycle_length == j``, while the rest are discarded.
 
   Attributes:
     iterations: The number of total iterations / batches to generate.
     cycle_length: The number of batches in a cycle, equivalently the separation
       between two consecutive appearances of the same example.
+    truncated_batch_size: If set, any bin with more than
+      ``truncated_batch_size`` examples is uniformly truncated to
+      ``truncated_batch_size`` once and reused across cycles.
   """
 
   iterations: int
   cycle_length: int
+  truncated_batch_size: int | None = None
 
   def __post_init__(self):
     _validate.non_negative(iterations=self.iterations)
     _validate.positive(cycle_length=self.cycle_length)
+    if self.truncated_batch_size is not None:
+      _validate.non_negative(truncated_batch_size=self.truncated_batch_size)
 
   def batch_iterator(
       self, num_examples: int, rng: RngType = None
@@ -394,6 +407,9 @@ class BallsInBinsSampling(BatchSelectionStrategy):
     rng = _random.default_rng(rng)
     dtype = _get_dtype(num_examples)
     groups = _independent_partition(num_examples, self.cycle_length, rng, dtype)
+    if self.truncated_batch_size is not None:
+      # Each group is already uniformly shuffled by _independent_partition.
+      groups = [g[: self.truncated_batch_size] for g in groups]
 
     for i in range(self.iterations):
       yield groups[i % self.cycle_length]

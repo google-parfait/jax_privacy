@@ -56,6 +56,11 @@ def _validate_balls_in_bins(strategy) -> None:
         'Importance sampling is only supported for balls-in-bins sampling, got'
         f' {type(strategy)}.'
     )
+  _validate.is_none(
+      'Importance sampling for balls-in-bins sampling does not support '
+      'truncation (yet).',
+      truncated_batch_size=strategy.truncated_batch_size,
+  )
 
 
 def log_support_bound(alpha: float, epsilon: float, kappa: float) -> float:
