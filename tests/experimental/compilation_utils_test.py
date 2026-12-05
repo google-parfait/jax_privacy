@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Set
+import functools
 import itertools
 
 from absl.testing import absltest
@@ -37,6 +38,28 @@ def brute_force_optimal_batch_sizes(
   candidates = itertools.combinations(unique, r=num_compilations)
   solution = min(candidates, key=cost)
   return set(int(x) for x in solution)
+
+
+def recursive_optimal_batch_sizes(
+    batch_sizes: list[int], num_compilations: int
+) -> Set[int]:
+  """Memoized recursive implementation of optimal_physical_batch_sizes."""
+  unique = sorted(set(batch_sizes))
+
+  @functools.lru_cache(maxsize=None)
+  def solve(c, p):
+    if c == 1:
+      return [unique[p]], unique[p] * (p + 1)
+    best_cost, best_solution = np.inf, None
+    for candidate in range(p):
+      cost = (p - candidate) * unique[p]
+      new_solution, new_cost = solve(c - 1, candidate)
+      if cost + new_cost < best_cost:
+        best_cost = cost + new_cost
+        best_solution = [unique[p]] + new_solution
+    return best_solution, best_cost
+
+  return set(solve(num_compilations, len(unique) - 1)[0])
 
 
 class OptimalBatchSizesTest(parameterized.TestCase):
@@ -77,6 +100,27 @@ class OptimalBatchSizesTest(parameterized.TestCase):
         batch_sizes, num_compilations=num_compilations
     )
     self.assertEqual(actual_batch_sizes, expected_batch_sizes)
+
+  @parameterized.parameters(range(16))
+  def test_matches_recursive_reference(self, seed):
+    prng = np.random.default_rng(seed)
+    batch_sizes = prng.integers(0, 500, size=60)
+    num_unique = len(set(batch_sizes.tolist()))
+    num_compilations = int(prng.integers(1, 7))
+    self.assertLessEqual(num_compilations, num_unique)
+
+    actual = compilation_utils.optimal_physical_batch_sizes(
+        batch_sizes, num_compilations=num_compilations
+    )
+    expected = recursive_optimal_batch_sizes(batch_sizes, num_compilations)
+    self.assertEqual(actual, expected)
+
+  @parameterized.parameters(0, -1, 4)
+  def test_invalid_num_compilations(self, num_compilations):
+    with self.assertRaisesRegex(ValueError, "num_compilations"):
+      compilation_utils.optimal_physical_batch_sizes(
+          [1, 2, 3], num_compilations=num_compilations
+      )
 
 
 if __name__ == "__main__":
