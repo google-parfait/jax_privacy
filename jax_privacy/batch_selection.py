@@ -632,6 +632,9 @@ class BMinSepSampling(BatchSelectionStrategy):
     b = self.min_sep
     rng = _random.default_rng(rng)
     dtype = _get_dtype(num_examples)
+    # The most recent iteration each example was sampled in (before truncation),
+    # initialized to a step far enough back to be eligible at iteration 0.
+    last_step = np.full(num_examples, -b, dtype=np.int64)
     if self.warm_start and b > 1:
       size = rng.binomial(n=num_examples, p=(b - 1) * p / (1 + (b - 1) * p))
       concatenated_history = rng.choice(
@@ -640,10 +643,10 @@ class BMinSepSampling(BatchSelectionStrategy):
           replace=False,
       )
       partition = _independent_partition(size, b - 1, rng, dtype)
-      history = [concatenated_history[idx] for idx in partition]
-    else:
-      history = []
-    for _ in range(self.iterations):
+      # Warm-start batch j plays the role of iteration j - (b - 1).
+      for j, idx in enumerate(partition):
+        last_step[concatenated_history[idx]] = j - (b - 1)
+    for step in range(self.iterations):
       # Simpler to just sample from all examples and then remove previously seen
       # examples, than to try to determine all examples not in history and
       # sample from just those.
@@ -656,17 +659,16 @@ class BMinSepSampling(BatchSelectionStrategy):
           size=sample_size,
           replace=False,
       )
-      for previous_batch in history:
-        sample = np.setdiff1d(sample, previous_batch, assume_unique=True)
-      history.append(sample)
+      # Drop examples that participated in the last b - 1 iterations. This is a
+      # single lookup, rather than one set difference per past batch.
+      sample = sample[step - last_step[sample] >= b]
+      last_step[sample] = step
       if self.truncated_batch_size is not None:
         sample = rng.choice(
             sample,
             size=min(sample.size, self.truncated_batch_size),
             replace=False,
         )
-      if len(history) >= b:
-        history.pop(0)
       yield sample
 
 
