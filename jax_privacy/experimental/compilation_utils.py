@@ -14,8 +14,6 @@
 
 """Experimental utilities for handling variable batch sizes."""
 
-import functools
-
 import numpy as np
 
 
@@ -37,8 +35,8 @@ def optimal_physical_batch_sizes(
   is :math:`B_i`.
 
   The time complexity of this function is :math:`O(C \cdot b^2)` where
-  :math:`b` is the number of unique batch sizes in the list. It is currently
-  not highly optimized.
+  :math:`b` is the number of unique batch sizes in the list, with the inner
+  minimization over candidate sizes vectorized.
 
   Args:
     batch_sizes: A list of non-negative integers :math:`B_1, \dots, B_n`.
@@ -47,26 +45,44 @@ def optimal_physical_batch_sizes(
 
   Returns:
     A set of integers.
+
+  Raises:
+    ValueError: If ``num_compilations`` is less than 1 or exceeds the number of
+      unique batch sizes.
   """
   unique = sorted(set(batch_sizes))
+  sizes = np.array(unique, dtype=np.int64)
+  num_unique = sizes.size
+  if not 1 <= num_compilations <= num_unique:
+    raise ValueError(
+        f'num_compilations={num_compilations} must be in [1, {num_unique}], '
+        'the number of unique batch sizes.'
+    )
 
-  @functools.lru_cache(maxsize=None)
-  def solve(C, p):  # pylint: disable=invalid-name
-    # Given C compilations remaining and p smallest batch sizes remaining, find
-    # optimal list of compiled batch sizes and its cost.
-    if C == 1:
-      solution = [unique[p]]
-      cost = unique[p] * (p + 1)
-      return solution, cost
+  # costs[p] is the optimal cost of covering the p + 1 smallest batch sizes
+  # with the current number of compilations, the largest being ``sizes[p]``.
+  # Starting from one compilation, each round adds one more compilation:
+  #   new_costs[p] = min_{k < p} (p - k) * sizes[p] + costs[k],
+  # where k is the index of the next-smaller compiled size. Only k at which the
+  # previous round was feasible (k >= round - 2) are considered.
+  costs = sizes * np.arange(1, num_unique + 1)
+  choices = []
+  for round_index in range(2, num_compilations + 1):
+    first = round_index - 2
+    new_costs = np.zeros_like(costs)
+    choice = np.zeros(num_unique, dtype=np.int64)
+    for p in range(first + 1, num_unique):
+      candidates = np.arange(first, p)
+      totals = (p - candidates) * sizes[p] + costs[first:p]
+      best = int(np.argmin(totals))  # The first minimizer, as a strict < would.
+      new_costs[p] = totals[best]
+      choice[p] = first + best
+    costs = new_costs
+    choices.append(choice)
 
-    best_cost = np.inf
-    best_solution = None
-    for candidate in range(p):
-      current_cost = (p - candidate) * unique[p]
-      new_solution, new_cost = solve(C - 1, candidate)
-      if current_cost + new_cost < best_cost:
-        best_cost = current_cost + new_cost
-        best_solution = [unique[p]] + new_solution
-    return best_solution, best_cost
-
-  return set(solve(num_compilations, len(unique) - 1)[0])
+  p = num_unique - 1
+  solution = [unique[p]]
+  for choice in reversed(choices):
+    p = int(choice[p])
+    solution.append(unique[p])
+  return set(solution)
