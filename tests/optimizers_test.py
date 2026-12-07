@@ -47,6 +47,22 @@ class FindAdaptiveStateTest(parameterized.TestCase):
     result = optimizers._find_adaptive_state(state)
     chex.assert_trees_all_equal_shapes_and_dtypes(result, params)
 
+  @parameterized.parameters(
+      dict(
+          optimizer=optax.chain(optax.clip_by_global_norm(1.0), optax.adam(1.0))
+      ),
+      dict(
+          optimizer=optax.chain(
+              optax.chain(optax.identity(), optax.clip(1.0)), optax.rmsprop(1.0)
+          )
+      ),
+  )
+  def test_finds_adaptive_state_after_other_transforms(self, optimizer):
+    params = {'w': jnp.ones(3)}
+    state = optimizer.init(params)
+    result = optimizers._find_adaptive_state(state)
+    chex.assert_trees_all_equal_shapes_and_dtypes(result, params)
+
   def test_raises_on_sgd_state(self):
     """Should raise ValueError for non-adaptive optimizer (SGD)."""
     opt = optax.sgd(1e-3)
