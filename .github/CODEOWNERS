@@ -12,5 +12,5 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Route external PR review requests to primary triage maintainer by default.
-* @ryan112358
+# Route external PR review requests to primary triage maintainers by default.
+* @ryan112358 @RamSaw
