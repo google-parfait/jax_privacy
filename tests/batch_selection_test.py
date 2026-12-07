@@ -434,6 +434,24 @@ class BatchSelectionTest(parameterized.TestCase):
     np.testing.assert_array_equal(batch[1], np.array([0, 1]))
     np.testing.assert_array_equal(batch[2], np.array([2, 3]))
 
+  def test_user_selection_cycles_across_batches_and_repeated_users(self):
+    """Each user's examples are used cyclically, also within one batch."""
+
+    class _RepeatingBatchStrategy(batch_selection.BatchSelectionStrategy):
+
+      def batch_iterator(self, num_examples: int, rng=None):
+        del num_examples, rng
+        yield np.array([0, 0, 1, 0])
+        yield np.array([0, 1, 2])
+
+    strategy = batch_selection.UserSelectionStrategy(
+        _RepeatingBatchStrategy(), examples_per_user_per_batch=2
+    )
+    user_ids = np.array([0, 0, 0, 1, 1, 2])
+    first, second = strategy.batch_iterator(user_ids, rng=0)
+    np.testing.assert_array_equal(first, [[0, 1], [2, 0], [3, 4], [1, 2]])
+    np.testing.assert_array_equal(second, [[0, 1], [3, 4], [5, 5]])
+
   @parameterized.named_parameters(
       ('empty_sample', np.array([0, 1])),
       ('empty_dataset', np.array([], dtype=np.int64)),
