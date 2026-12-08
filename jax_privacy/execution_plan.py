@@ -47,12 +47,14 @@ guarantee.
 Constructors for these plans are highly configurable, offering access to the
 full capabilities of the underlying components while also providing sensible
 defaults. Our primary entry point is currently
-:class:`~jax_privacy.execution_plan.BandMFConfig`, although more will become
-available in the future.
+:class:`~jax_privacy.execution_plan.BandMFConfig`, with
+:class:`~jax_privacy.execution_plan.BLTConfig` providing memory-efficient
+streaming matrix factorization; more will become available in the future.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import dataclasses
 import enum
 import functools
@@ -61,6 +63,7 @@ from typing import Callable, Protocol
 
 import dp_accounting
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 
@@ -71,6 +74,7 @@ from . import batch_selection
 from . import clipping
 from . import noise_addition
 from . import sharding_utils
+from .matrix_factorization import buffered_toeplitz
 from .matrix_factorization import toeplitz
 
 NeighboringRelation = dp_accounting.NeighboringRelation
@@ -195,14 +199,17 @@ class DPExecutionPlan:
   neighboring_relation: NeighboringRelation
 
 
+# TODO: Consider a public dp_event (and neighboring_relation) on
+# calibrated configs, so callers that only need accounting (custom calibration,
+# privacy reports) need not call make().
 class ExecutionPlanConfig(Protocol):
   """Protocol for configs that build a ``DPExecutionPlan``.
 
   Any config that produces a
   :class:`~jax_privacy.execution_plan.DPExecutionPlan` from
   :class:`~jax_privacy.execution_plan.PerformanceFlags` satisfies this protocol
-  (e.g.
-  :class:`~jax_privacy.execution_plan.BandMFConfig`).
+  (e.g. :class:`~jax_privacy.execution_plan.BandMFConfig` or
+  :class:`~jax_privacy.execution_plan.BLTConfig`).
   Consuming a config rather than a pre-built plan lets callers read
   performance-only settings (such as the aggregation ``dtype``) directly from
   the :class:`~jax_privacy.execution_plan.PerformanceFlags` without
@@ -371,6 +378,8 @@ class BandMFConfig:
     """The number of bands in the strategy matrix."""
     return len(self.strategy)
 
+  # TODO: Remove this property. Error computation belongs in
+  # matrix_factorization.
   @property
   def rmse(self) -> float:
     """Root mean squared error of the mechanism on the prefix-sum workload.
@@ -445,16 +454,20 @@ class BandMFConfig:
         )
     raise ValueError(f'Unsupported sampling_strategy: {self.sampling_strategy}')
 
-  def _get_dp_event(self, sigma: float) -> dp_accounting.DpEvent:
+  def _get_dp_event(self, noise_multiplier: float) -> dp_accounting.DpEvent:
     """Returns a DpEvent for the BandMF mechanism."""
-    if sigma == 0.0 or np.isinf(self.l2_clip_norm):
+    # noise_multiplier is relative to the sensitivity of one participation,
+    # which is what the accounting functions below expect: they assume a
+    # strategy matrix with maximum column norm one, and make() scales the
+    # noise by the actual maximum column norm.
+    if noise_multiplier == 0.0 or np.isinf(self.l2_clip_norm):
       return dp_accounting.NonPrivateDpEvent()
     match self.sampling_strategy:
       case SamplingStrategy.CYCLIC_RANDOM_ALLOCATION:
         if not float(self.expected_participations).is_integer():
           return dp_accounting.UnsupportedDpEvent()
         return accounting.random_allocation_bandmf_event(
-            noise_multiplier=sigma,
+            noise_multiplier=noise_multiplier,
             iterations=self.iterations,
             num_bands=self.num_bands,
             total_participations=int(self.expected_participations),
@@ -466,7 +479,7 @@ class BandMFConfig:
         if self.truncated_batch_size:
           group_size = self.num_examples // self.num_bands
           return accounting.truncated_amplified_bandmf_event(
-              noise_multiplier=sigma,
+              noise_multiplier=noise_multiplier,
               iterations=self.iterations,
               num_bands=self.num_bands,
               largest_group_size=group_size,
@@ -475,7 +488,7 @@ class BandMFConfig:
           )
         else:
           return accounting.amplified_bandmf_event(
-              noise_multiplier=sigma,
+              noise_multiplier=noise_multiplier,
               iterations=self.iterations,
               num_bands=self.num_bands,
               sampling_prob=sampling_prob,
@@ -504,6 +517,8 @@ class BandMFConfig:
   ) -> BandMFConfig:
     """Returns a new config with a calibrated ``noise_multiplier``.
 
+    Only ``noise_multiplier`` changes; any value already set is replaced.
+
     Args:
       epsilon: The target privacy budget.
       delta: The target privacy failure probability.
@@ -516,6 +531,13 @@ class BandMFConfig:
     Returns:
       A new BandMFConfig with calibrated ``noise_multiplier``.
     """
+    # Design note: This method ends up being duplicated in most *Config
+    # classes. This is probably fine for now; having this as a method allows
+    # for nice user syntax via Config.default(...).calibrate(...), and
+    # the duplication means the documentation is explicit and easy to find.
+    # So for now, we accept the code duplication and just keep the
+    # implementations consistent.
+
     _validate.finite(
         context='Cannot calibrate noise for unbounded sensitivity.',
         l2_clip_norm=self.l2_clip_norm,
@@ -623,7 +645,6 @@ class BandMFConfig:
       # noise-free BandMF config serve as a control in experiments.
       privatizer = optax.identity()
     else:
-      max_column_norm = self._max_column_norm
       column_normalize_for_n = (
           self.iterations if self.column_normalize else None
       )
@@ -640,8 +661,531 @@ class BandMFConfig:
       privatizer = noise_addition.matrix_factorization_privatizer(
           noising_matrix,
           stddev=float(
-              self.noise_multiplier * query_sensitivity * max_column_norm
+              self.noise_multiplier * query_sensitivity * self._max_column_norm
           ),
+          rng=rng,
+          dtype=performance_flags.dtype,
+          intermediate_strategy=performance_flags.intermediate_strategy,
+      )
+      if performance_flags.param_specs is not None:
+        privatizer = sharding_utils.with_sharding_specs(
+            privatizer, performance_flags.param_specs
+        )
+
+    return DPExecutionPlan(
+        clipped_grad=clipped_grad_transform,
+        batch_selection_strategy=self.batch_selection_strategy,
+        noise_addition_transform=privatizer,
+        dp_event=dp_event,
+        neighboring_relation=self._neighboring_relation,
+    )
+
+
+class BLTSamplingStrategy(enum.StrEnum):
+  """Specifies the batch selection strategy for ``BLTConfig``.
+
+  This also determines the privacy accounting approach (in particular, whether
+  or not privacy amplification is used). See each strategy entry for details,
+  and the `batch selection summary table
+  <https://jax-privacy.readthedocs.io/en/latest/batch_selection.html#summary-table>`_
+  for the research background of each strategy.
+  """
+
+  FIXED_ORDER = enum.auto()
+  """Shuffle once, then cycle through the same fixed order every epoch.
+
+  Examples are shuffled into ``min_sep`` equal-size batches, which are visited
+  in the same round-robin order in every epoch ("Fixed-order + multi-epoch"
+  row), via :class:`~jax_privacy.batch_selection.CyclicPoissonSampling` with
+  ``sampling_prob=1`` and ``partition_type=EQUAL_SPLIT``. The order is not
+  reshuffled between epochs, since that could place an example's
+  participations less than ``min_sep`` iterations apart. Equal-size batches
+  require the dataset size to be public (``REPLACE_SPECIAL`` adjacency), and
+  ``num_examples % min_sep`` examples are discarded. Uses unamplified
+  Gaussian accounting.
+  """
+
+  BALLS_IN_BINS = enum.auto()
+  """Assign each example to a uniformly random batch slot within each cycle.
+
+  Each example is independently assigned to one of ``min_sep`` bins uniformly
+  at random, and bins participate in round-robin order ("Balls-in-bins" row),
+  via :class:`~jax_privacy.batch_selection.BallsInBinsSampling`. Batch sizes
+  vary, but the dataset size need not be public (``ADD_OR_REMOVE_ONE``
+  adjacency). The ``dp_event`` depends on ``min_sep``:
+
+  * ``min_sep <= iterations`` (one or more epochs): the same unamplified
+    Gaussian mechanism as :attr:`FIXED_ORDER`, which is a valid upper bound.
+    Tighter amplified Monte Carlo accounting is available via
+    :mod:`~jax_privacy.experimental.monte_carlo`.
+  * ``min_sep > iterations`` (part of one epoch): only ``iterations`` of the
+    ``min_sep`` bins are used, so each example participates at most once, with
+    probability ``iterations / min_sep``. This is single-epoch Poisson
+    sampling, and the ``dp_event`` is a Poisson-subsampled Gaussian mechanism
+    with that sampling probability, which gives amplification by subsampling.
+  """
+
+
+@functools.lru_cache(maxsize=64)
+def _blt_sensitivity(
+    iterations: int,
+    min_sep: int,
+    buf_decay: tuple[float, ...],
+    output_scale: tuple[float, ...],
+) -> float:
+  """Returns the min-sep sensitivity of a BLT strategy matrix."""
+  # Computed in float64 on CPU/GPU because TPUs do not support float64.
+  # pylint: disable=protected-access
+  device = buffered_toeplitz._gpu_or_cpu_device()
+  # pylint: enable=protected-access
+  with jax.enable_x64(), jax.set_mesh(None), jax.default_device(device):
+    blt = buffered_toeplitz.BufferedToeplitz.build(buf_decay, output_scale)
+    sens_squared = toeplitz.minsep_sensitivity_squared(
+        blt.toeplitz_coefs(iterations),
+        min_sep,
+        n=iterations,
+        max_participations=math.ceil(iterations / min_sep),
+    )
+  return math.sqrt(float(sens_squared))
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class BLTConfig:
+  """Configuration for a Buffered Linear Toeplitz (BLT) DPExecutionPlan.
+
+  Wraps
+  :class:`~jax_privacy.matrix_factorization.buffered_toeplitz.BufferedToeplitz`
+  for streaming matrix factorization, requiring only ``len(buf_decay)``
+  streaming state buffers. Each example participates at most
+  ``ceil(iterations / min_sep)`` times with consecutive participations at least
+  ``min_sep`` iterations apart.
+
+  Prefer :meth:`~jax_privacy.execution_plan.BLTConfig.default`, which optimizes
+  the BLT strategy. Construct a ``BLTConfig`` directly only to supply
+  precomputed ``buf_decay`` and ``output_scale``. See
+  :class:`~jax_privacy.execution_plan.BLTSamplingStrategy` for the privacy
+  accounting of each batch selection strategy.
+
+  Example Usage (Multi-epoch BLT with balls-in-bins sampling):
+    >>> config = BLTConfig.default(  # doctest: +SKIP
+    ...     iterations=1000,
+    ...     min_sep=250,
+    ...     sampling_strategy=BLTSamplingStrategy.BALLS_IN_BINS,
+    ... ).calibrate(epsilon=1.0, delta=1e-5)
+
+  Example Usage (Part of one epoch, with amplified accounting):
+    >>> config = BLTConfig.default(  # doctest: +SKIP
+    ...     iterations=1000,
+    ...     min_sep=10_000,
+    ...     sampling_strategy=BLTSamplingStrategy.BALLS_IN_BINS,
+    ... ).calibrate(epsilon=1.0, delta=1e-5)
+
+  Example Usage (Direct BLT parameters):
+    >>> config = BLTConfig(
+    ...     iterations=10,
+    ...     buf_decay=(0.9, 0.5),
+    ...     output_scale=(0.2, 0.1),
+    ...     min_sep=10,
+    ...     sampling_strategy=BLTSamplingStrategy.BALLS_IN_BINS,
+    ...     noise_multiplier=1.0,
+    ... )
+
+  Example Usage (RMSE on prefix sums, in units of the clipped gradient):
+    >>> with jax.enable_x64():
+    ...   loss_fn = buffered_toeplitz.LossFn.build_min_sep(
+    ...       n=config.iterations,
+    ...       error='mean',
+    ...       min_sep=config.min_sep,
+    ...       max_participations=config.max_participations,
+    ...   )
+    ...   mse = float(loss_fn.loss(config.strategy_blt))
+    >>> rmse = config.noise_multiplier * mse**0.5
+
+  References: `Dvijotham et al. (2024) <https://arxiv.org/abs/2404.16706>`_ and
+  `McMahan et al. (2024) <https://arxiv.org/abs/2408.08868>`_.
+
+  .. rubric:: Batch sizes
+
+  Like :class:`~jax_privacy.execution_plan.BandMFConfig`, this config does not
+  store a batch size. Batch sizes follow from the batch selection strategy and
+  the dataset size ``num_examples`` passed to ``batch_iterator``, where
+  ``min_sep`` is the number of batches per epoch:
+
+  * ``BALLS_IN_BINS`` gives variable batch sizes with mean ``num_examples /
+    min_sep``.
+  * ``FIXED_ORDER`` gives batches of exactly ``num_examples // min_sep``
+    examples.
+
+  In practice, when the ``BLTConfig`` is chosen with knowledge of the dataset
+  size, the user will generally want to specify a batch size and iterations as
+  training hyperparameters, in which case ``min_sep`` should be inferred before
+  constructing the ``BLTConfig``, as ``min_sep = num_examples // batch_size``.
+  The config then behaves as follows:
+
+  .. list-table::
+     :header-rows: 1
+
+     * - ``iterations * batch_size``
+       - Behavior
+     * - Equals ``num_examples`` (one epoch)
+       - ``min_sep == iterations``, so each example participates once.
+     * - Exceeds ``num_examples`` (multiple epochs)
+       - ``min_sep < iterations``, so each example participates up to
+         ``ceil(iterations / min_sep)`` times.
+     * - Less than ``num_examples`` (part of one epoch)
+       - ``min_sep > iterations``, so only ``iterations`` of the ``min_sep``
+         batches are used. Examples in the other batches never participate.
+         The accounting is amplified with ``BALLS_IN_BINS``, but not with
+         ``FIXED_ORDER``.
+
+  Attributes:
+    iterations: Total number of training iterations. Must be positive.
+    buf_decay: Buffer decay parameters of the BLT strategy matrix ``C``. Must be
+      non-empty.
+    output_scale: Buffer readout scale parameters of the BLT strategy matrix
+      ``C``.
+    min_sep: Minimum separation between any two participations of an example,
+      i.e., the number of batches per epoch. May exceed ``iterations``, in which
+      case only part of one epoch is used.
+    sampling_strategy: The batch selection strategy.
+    noise_multiplier: Ratio of the Gaussian noise standard deviation to the
+      sensitivity of the mechanism, i.e., the clipped-gradient sensitivity times
+      the min-sep sensitivity of ``C`` over all ``max_participations``
+      participations. This is the noise multiplier of the ``dp_event``. (For
+      :class:`~jax_privacy.execution_plan.BandMFConfig`, whose ``dp_event``
+      composes one event per participation, it is relative to a single
+      participation instead, so the values are not comparable.) Usually set by
+      calling :meth:`~jax_privacy.execution_plan.BLTConfig.calibrate` after
+      constructing with an initial ``None`` value.
+    l2_clip_norm: Maximum L2 norm of per-example gradients.
+    rescale_to_unit_norm: Whether to divide clipped gradients by
+      ``l2_clip_norm``.
+    normalize_by: Divisor applied to summed clipped gradients.
+  """
+
+  iterations: int
+  buf_decay: Sequence[float]
+  output_scale: Sequence[float]
+  # TODO: Consider taking a target batch size (with the dataset
+  # size) as an alternative to min_sep, and likewise for
+  # expected_participations in BandMFConfig.
+  min_sep: int
+  # TODO: Once batch selection strategies are JSON-serializable,
+  # consider storing the strategy itself in place of sampling_strategy.
+  sampling_strategy: BLTSamplingStrategy
+  noise_multiplier: float | None = None
+  l2_clip_norm: float = 1.0
+  rescale_to_unit_norm: bool = True
+  normalize_by: float = 1.0
+
+  def __post_init__(self):
+    _validate.non_negative(l2_clip_norm=self.l2_clip_norm)
+    _validate.positive(
+        iterations=self.iterations,
+        min_sep=self.min_sep,
+        normalize_by=self.normalize_by,
+    )
+    _validate.finite(normalize_by=self.normalize_by)
+    if self.rescale_to_unit_norm:
+      _validate.finite(
+          context='l2_clip_norm must be finite when rescale_to_unit_norm=True.',
+          l2_clip_norm=self.l2_clip_norm,
+      )
+    decay_arr = np.asarray(self.buf_decay, dtype=np.float64)
+    scale_arr = np.asarray(self.output_scale, dtype=np.float64)
+    _validate.ndim(1, buf_decay=decay_arr, output_scale=scale_arr)
+    _validate.non_empty(buf_decay=decay_arr)
+    _validate.same_shape(buf_decay=decay_arr, output_scale=scale_arr)
+    # |buf_decay| >= 1 gives exponentially growing Toeplitz coefficients (an
+    # unstable strategy that BLT optimization never produces).
+    _validate.in_range(-1, 1, closed='neither', buf_decay=decay_arr)
+    _validate.finite(output_scale=scale_arr)
+    object.__setattr__(self, 'buf_decay', tuple(float(x) for x in decay_arr))
+    object.__setattr__(self, 'output_scale', tuple(float(x) for x in scale_arr))
+
+    if not isinstance(self.sampling_strategy, BLTSamplingStrategy):
+      raise ValueError(
+          f'Unsupported sampling_strategy: {self.sampling_strategy!r}.'
+      )
+    if self.noise_multiplier is not None:
+      _validate.non_negative(noise_multiplier=self.noise_multiplier)
+      if self.noise_multiplier > 0:
+        _validate.finite(
+            context='Noise stddev scales with it when noise_multiplier > 0.',
+            l2_clip_norm=self.l2_clip_norm,
+        )
+    _ = self.batch_selection_strategy
+
+  @classmethod
+  def default(
+      cls,
+      *,
+      iterations: int,
+      min_sep: int,
+      sampling_strategy: BLTSamplingStrategy,
+      max_buffers: int = 4,
+      error: str = 'mean',
+      strategy_optimization_steps: int = 600,
+      noise_multiplier: float | None = None,
+      l2_clip_norm: float = 1.0,
+      rescale_to_unit_norm: bool = True,
+      normalize_by: float = 1.0,
+  ) -> BLTConfig:
+    """Returns a config with a BLT strategy optimized for ``min_sep``.
+
+    Args:
+      iterations: Total number of training iterations.
+      min_sep: Number of batches per epoch. Each example participates at most
+        ``ceil(iterations / min_sep)`` times. May exceed ``iterations``, in
+        which case only part of one epoch is used.
+      sampling_strategy: The batch selection strategy.
+      max_buffers: Maximum number of BLT buffers to optimize for.
+      error: Either ``'mean'`` or ``'max'`` prefix-sum squared error objective.
+      strategy_optimization_steps: Maximum L-BFGS steps per buffer count.
+      noise_multiplier: See :class:`~jax_privacy.execution_plan.BLTConfig`.
+      l2_clip_norm: Maximum L2 norm of per-example gradients.
+      rescale_to_unit_norm: Whether to divide clipped gradients by
+        ``l2_clip_norm``.
+      normalize_by: Divisor applied to summed clipped gradients.
+
+    Returns:
+      A :class:`~jax_privacy.execution_plan.BLTConfig` with optimized
+      ``buf_decay`` and ``output_scale``.
+    """
+    _validate.positive(iterations=iterations, min_sep=min_sep)
+    blt = buffered_toeplitz.optimize(
+        n=iterations,
+        min_sep=min_sep,
+        max_participations=math.ceil(iterations / min_sep),
+        error=error,
+        min_buffers=1,  # BLTConfig requires at least one buffer.
+        max_buffers=max_buffers,
+        max_optimizer_steps=strategy_optimization_steps,
+    )
+    return cls(
+        iterations=iterations,
+        buf_decay=np.asarray(blt.buf_decay),
+        output_scale=np.asarray(blt.output_scale),
+        min_sep=min_sep,
+        sampling_strategy=sampling_strategy,
+        noise_multiplier=noise_multiplier,
+        l2_clip_norm=l2_clip_norm,
+        rescale_to_unit_norm=rescale_to_unit_norm,
+        normalize_by=normalize_by,
+    )
+
+  @property
+  def num_buffers(self) -> int:
+    """Returns the number of streaming buffers in the BLT strategy."""
+    return len(self.buf_decay)
+
+  @property
+  def max_participations(self) -> int:
+    """Maximum participations per example (the number of epochs)."""
+    return math.ceil(self.iterations / self.min_sep)
+
+  @property
+  def strategy_blt(self) -> buffered_toeplitz.BufferedToeplitz:
+    """The BLT strategy matrix ``C``, with ``float64`` parameters.
+
+    A ``float64`` BLT requires ``jax_enable_x64``, so access this property and
+    compute with the result inside ``with jax.enable_x64():``.
+    """
+    return buffered_toeplitz.BufferedToeplitz.build(
+        self.buf_decay, self.output_scale
+    )
+
+  @property
+  def _neighboring_relation(self) -> NeighboringRelation:
+    """Returns the neighboring relation for the config."""
+    if self.sampling_strategy == BLTSamplingStrategy.FIXED_ORDER:
+      return NeighboringRelation.REPLACE_SPECIAL
+    return NeighboringRelation.ADD_OR_REMOVE_ONE
+
+  @property
+  def batch_selection_strategy(self) -> batch_selection.BatchSelectionStrategy:
+    """Returns the batch selection strategy for this configuration."""
+    match self.sampling_strategy:
+      case BLTSamplingStrategy.FIXED_ORDER:
+        return batch_selection.CyclicPoissonSampling(
+            sampling_prob=1.0,
+            iterations=self.iterations,
+            cycle_length=self.min_sep,
+            partition_type=batch_selection.PartitionType.EQUAL_SPLIT,
+        )
+      case BLTSamplingStrategy.BALLS_IN_BINS:
+        # Equivalent to CyclicPoissonSampling(sampling_prob=1) with an
+        # INDEPENDENT partition, but experimental.monte_carlo accepts this
+        # class directly for tighter amplified accounting.
+        return batch_selection.BallsInBinsSampling(
+            iterations=self.iterations, cycle_length=self.min_sep
+        )
+    raise ValueError(f'Unsupported sampling_strategy: {self.sampling_strategy}')
+
+  def _check_calibrated(self) -> None:
+    """Raises ValueError if noise_multiplier has not been set."""
+    _validate.not_none(
+        'Call calibrate() or provide noise_multiplier directly.',
+        noise_multiplier=self.noise_multiplier,
+    )
+
+  def _get_dp_event(self, noise_multiplier: float) -> dp_accounting.DpEvent:
+    """Returns the tightest available DpEvent for the BLT mechanism."""
+    # noise_multiplier is relative to the sensitivity of the whole mechanism
+    # (see make()), so it is the noise multiplier of each event below.
+    if noise_multiplier == 0.0 or np.isinf(self.l2_clip_norm):
+      return dp_accounting.NonPrivateDpEvent()
+    if (
+        self.sampling_strategy == BLTSamplingStrategy.BALLS_IN_BINS
+        and self.min_sep > self.iterations
+    ):
+      # Only iterations of the min_sep bins are used. So each example
+      # participates at most once, independently with probability
+      # iterations / min_sep, in a uniformly random iteration. Given that
+      # iteration, this is a Poisson-subsampled Gaussian mechanism whose
+      # sensitivity is one column norm of C. That is at most the min-sep
+      # sensitivity (the maximum column norm) that make() scales the noise by.
+      return dp_accounting.PoissonSampledDpEvent(
+          self.iterations / self.min_sep,
+          dp_accounting.GaussianDpEvent(noise_multiplier),
+      )
+    # Given the batch assignment, this is a single Gaussian mechanism.
+    # TODO: Return an amplified event for multi-epoch
+    # BALLS_IN_BINS.
+    return dp_accounting.GaussianDpEvent(noise_multiplier)
+
+  def calibrate(
+      self,
+      *,
+      epsilon: float,
+      delta: float,
+      tol: float | None = None,
+      accountant_fn: AccountantFn = dp_accounting.pld.PLDAccountant,
+  ) -> BLTConfig:
+    """Returns a new config with a calibrated ``noise_multiplier``.
+
+    Only ``noise_multiplier`` changes; any value already set is replaced.
+
+    Args:
+      epsilon: The target privacy budget.
+      delta: The target privacy failure probability.
+      tol: Optional tolerance in ``noise_multiplier`` space for binary search.
+      accountant_fn: Function returning a fresh privacy accountant given a
+        neighboring relation. Defaults to
+        :class:`~dp_accounting.pld.PLDAccountant`.
+
+    Returns:
+      A new :class:`~jax_privacy.execution_plan.BLTConfig` with calibrated
+      ``noise_multiplier``.
+    """
+    # See design note on BandMFConfig.calibrate.
+    _validate.finite(
+        context='Cannot calibrate noise for unbounded sensitivity.',
+        l2_clip_norm=self.l2_clip_norm,
+    )
+    noise_multiplier = dp_accounting.calibrate_dp_mechanism(
+        make_fresh_accountant=lambda: accountant_fn(self._neighboring_relation),
+        make_event_from_param=self._get_dp_event,
+        target_epsilon=epsilon,
+        target_delta=delta,
+        tol=tol,
+    )
+    return dataclasses.replace(self, noise_multiplier=noise_multiplier)
+
+  def make(
+      self,
+      performance_flags: PerformanceFlags | None = None,
+      rng: np.random.Generator | int | None = None,
+      *,
+      noise_seed: int | None = None,
+  ) -> DPExecutionPlan:
+    """Returns a DP execution plan for the given BLT mechanism config.
+
+    Args:
+      performance_flags: Optional performance flags that control implementation
+        details such as ``dtype``, ``sharding``, and ``microbatching``. If
+        ``None``, default values are used for all performance flags.
+      rng: Optional random seed or ``numpy.random.Generator`` used for noise
+        addition. If ``None``, a fresh random seed is drawn; pass an explicit
+        seed or generator for deterministic runs (and keep it secret in
+        production deployments).
+      noise_seed: Deprecated; use ``rng`` instead.
+
+    Returns:
+      A DPExecutionPlan configured from this config and the given performance
+      flags.
+
+    Raises:
+      ValueError: If ``noise_multiplier`` has not been set, or if
+        ``performance_flags.dtype`` is unsupported (non-floating, narrower than
+        32-bit, or 64-bit without ``jax_enable_x64``) or invalidates
+        ``buf_decay`` / ``output_scale`` when cast.
+    """
+    self._check_calibrated()
+    if performance_flags is None:
+      performance_flags = PerformanceFlags()
+    rng = _random.resolve_rng(rng, noise_seed=noise_seed)
+    if rng is None:
+      rng = performance_flags.noise_seed
+
+    @functools.wraps(clipping.clipped_grad)
+    def clipped_grad_transform(*args, **kwargs):
+      return clipping.clipped_grad(
+          *args,
+          **kwargs,
+          l2_clip_norm=self.l2_clip_norm,
+          normalize_by=self.normalize_by,
+          rescale_to_unit_norm=self.rescale_to_unit_norm,
+          dtype=performance_flags.dtype,
+          microbatch_size=performance_flags.microbatch_size,
+          spmd_axis_name=performance_flags.batch_axis_name,
+          keep_batch_dim=performance_flags.keep_batch_dim,
+      )
+
+    dp_event = self._get_dp_event(self.noise_multiplier)
+    if self.noise_multiplier == 0.0:
+      privatizer = optax.identity()
+    else:
+      dtype = jnp.dtype(performance_flags.dtype)
+      if not jnp.issubdtype(dtype, jnp.floating) or jnp.finfo(dtype).bits < 32:
+        raise ValueError(
+            'BLTConfig requires a floating-point dtype with at least 32 bits,'
+            f' got {dtype}.'
+        )
+      if jnp.finfo(dtype).bits > 32 and not jax.config.jax_enable_x64:
+        raise ValueError(
+            f'BLTConfig.make with dtype={dtype} requires jax_enable_x64=True.'
+        )
+      buf_decay = np.asarray(self.buf_decay, dtype=dtype)
+      output_scale = np.asarray(self.output_scale, dtype=dtype)
+      # Downcasting can round buf_decay near +-1 to +-1, overflow output_scale,
+      # or shift the realized BLT's sensitivity.
+      _validate.in_range(-1, 1, closed='neither', buf_decay=buf_decay)
+      _validate.finite(
+          context=f'Overflowed when casting to {dtype}.',
+          output_scale=output_scale,
+      )
+      sensitivity = _blt_sensitivity(
+          self.iterations,
+          self.min_sep,
+          tuple(float(x) for x in buf_decay),
+          tuple(float(x) for x in output_scale),
+      )
+      # As in BandMFConfig.make, keep the closed-over BLT parameters
+      # uncommitted so shard_map in with_sharding_specs does not see
+      # AxisType.Auto constants.
+      with jax.set_mesh(None):
+        # StreamingMatrixBuilder parameterizes C; build_inverse() implements
+        # Algorithm 3 of McMahan et al. (2024) to multiply by C^{-1} directly.
+        noising_matrix = buffered_toeplitz.StreamingMatrixBuilder(
+            buf_decay=buf_decay,
+            output_scale=output_scale,
+        ).build_inverse()
+
+      query_sensitivity = clipped_grad_transform(lambda: None).sensitivity()
+      privatizer = noise_addition.matrix_factorization_privatizer(
+          noising_matrix,
+          stddev=float(self.noise_multiplier * query_sensitivity * sensitivity),
           rng=rng,
           dtype=performance_flags.dtype,
           intermediate_strategy=performance_flags.intermediate_strategy,

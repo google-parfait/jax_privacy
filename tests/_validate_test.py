@@ -159,6 +159,16 @@ class ValidateTest(parameterized.TestCase):
     ):
       _validate.is_int(context='Extra context.', x=2.5)
 
+  def test_non_negative_and_positive_nan_and_inf(self):
+    _validate.non_negative(x=float('inf'))
+    _validate.positive(x=float('inf'))
+    for bad in (float('nan'), [0.0, float('nan')]):
+      with self.assertRaisesRegex(ValueError, 'Expected x='):
+        _validate.non_negative(x=bad)
+    for bad in (float('nan'), [1.0, float('nan')]):
+      with self.assertRaisesRegex(ValueError, 'Expected x='):
+        _validate.positive(x=bad)
+
 
 if __name__ == '__main__':
   absltest.main()

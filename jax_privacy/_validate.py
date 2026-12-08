@@ -42,14 +42,14 @@ import numpy as np
 def non_negative(**kwargs):
   """Validates that all values are non-negative."""
   for name, value in kwargs.items():
-    if np.any(np.asarray(value) < 0):
+    if not np.all(np.asarray(value) >= 0):
       raise ValueError(f'Expected {name}={value} >= 0.')
 
 
 def positive(**kwargs):
   """Validates that all values are positive."""
   for name, value in kwargs.items():
-    if np.any(np.asarray(value) <= 0):
+    if not np.all(np.asarray(value) > 0):
       raise ValueError(f'Expected {name}={value} > 0.')
 
 
