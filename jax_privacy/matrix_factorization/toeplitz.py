@@ -765,11 +765,23 @@ def banded_inverse_square_root_noising_coefs(
   workload_coef = pad_coefs_to_n(workload_coef, num_bands)
   sqrt_coefs = jnp.zeros(num_bands, dtype=workload_coef.dtype)
   sqrt_coefs = sqrt_coefs.at[0].set(jnp.sqrt(workload_coef[0]))
-  for j in range(1, num_bands):
-    inner = jnp.dot(sqrt_coefs[1:j], sqrt_coefs[1:j][::-1])
-    sqrt_coefs = sqrt_coefs.at[j].set(
+  lags = jnp.arange(num_bands)
+
+  def update(j, sqrt_coefs):
+    # The square root S satisfies S @ S = workload for lower-triangular
+    # Toeplitz matrices, so coefficient j solves
+    # 2 * s[0] * s[j] + sum_{i=1}^{j-1} s[i] * s[j - i] = workload[j].
+    reflected = sqrt_coefs[(j - lags) % num_bands]
+    inner = jnp.sum(
+        jnp.where((lags >= 1) & (lags < j), sqrt_coefs * reflected, 0)
+    )
+    return sqrt_coefs.at[j].set(
         (workload_coef[j] - inner) / (2 * sqrt_coefs[0])
     )
+
+  # A (jit-compatible) loop keeps tracing and compilation independent of
+  # `num_bands`, rather than dispatching or unrolling O(num_bands) updates.
+  sqrt_coefs = jax.lax.fori_loop(1, num_bands, update, sqrt_coefs)
   return inverse_coef(sqrt_coefs, num_bands)[:num_bands]
 
 
