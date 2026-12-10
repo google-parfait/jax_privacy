@@ -23,9 +23,9 @@ rank. See `Wang and Zhang (2026) <https://arxiv.org/abs/2606.00944>`_.
 
 from __future__ import annotations
 
+import collections.abc
 import dataclasses
-from collections.abc import Callable, Hashable
-from typing import Literal, NamedTuple
+import typing
 
 import jax
 import jax.numpy as jnp
@@ -35,7 +35,7 @@ from jax_privacy.experimental import _prism_adaptive
 from jax_privacy.experimental import _prism_geometry
 
 
-class LoRAFactor(NamedTuple):
+class LoRAFactor(typing.NamedTuple):
   """Identifies a matrix leaf and its rank axis in one low-rank adapter.
 
   With the rank axis moved to the end, the product is ``A @ B.T``.
@@ -51,18 +51,20 @@ class LoRAFactor(NamedTuple):
   0
   """
 
-  pair_id: Hashable
-  role: Literal['A', 'B']
+  pair_id: collections.abc.Hashable
+  role: typing.Literal['A', 'B']
   rank_axis: int = -1
 
 
-_PairFn = Callable[
+_PairFn = collections.abc.Callable[
     [jax.tree_util.KeyPath, jax.Array],
-    LoRAFactor | tuple[Hashable, Literal['A', 'B']] | None,
+    LoRAFactor
+    | tuple[collections.abc.Hashable, typing.Literal['A', 'B']]
+    | None,
 ]
 
 
-class _Leaf(NamedTuple):
+class _Leaf(typing.NamedTuple):
   """Location of a factor in a flattened PyTree."""
 
   index: int
