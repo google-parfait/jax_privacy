@@ -35,9 +35,11 @@ Example Usage:
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 import dataclasses
 import functools
 import itertools
+import math
 from typing import Any
 
 import jax
@@ -63,19 +65,57 @@ def _make_accum_initializer(params: training.Params, dtype: Any) -> Any:
   return jax.jit(zero, out_shardings=shardings)
 
 
+def _iter_bucketed_minibatches(
+    indices: np.ndarray,
+    bucket_ids: np.ndarray,
+    minibatch_size: int | Sequence[int],
+    microbatch_size: int | None,
+) -> Iterator[tuple[int, np.ndarray]]:
+  """Yields (bucket_id, minibatch_indices) pairs grouped by bucket."""
+  step_bucket_ids = bucket_ids[indices]
+  is_seq = isinstance(minibatch_size, Sequence)
+  # No sampled examples: yield one all-padding minibatch in the lowest bucket.
+  for b in np.unique(step_bucket_ids).tolist() or [int(bucket_ids.min())]:
+    minibatches = batch_selection.split_and_pad_global_batch(
+        indices[step_bucket_ids == b],
+        minibatch_size[b] if is_seq else minibatch_size,
+        microbatch_size,
+    )
+    for minibatch_indices in minibatches:
+      yield b, minibatch_indices
+
+
 # Use eq=False so jax.jit hashes by object ID (BandMFConfig holds an ndarray).
 @dataclasses.dataclass(frozen=True, kw_only=True, eq=False)
 class DPTrainer:
   """Experimental DP trainer with decoupled gradient accumulation.
 
+  For shape bucketing, bucket lengths and their matching ``minibatch_size`` are
+  fixed up front (shorter buckets can use larger minibatches), while each
+  dataset's ``bucket_ids`` and padded records are prepared from those buckets
+  and passed to :meth:`fit`:
+
+  .. code-block:: python
+
+    buckets = (512, 2048)  # Fixed bucket boundaries (for data prep).
+    minibatch_size = (16, 4)  # Shorter buckets can fit larger minibatches.
+    trainer = DPTrainer(..., minibatch_size=minibatch_size)
+
+    # Scan data lengths to get bucket_ids, and pad each record to its bucket.
+    bucket_ids = np.searchsorted(buckets, lengths)
+    dataset = raw_dataset.map(lambda x: pad_to_bucket(x, buckets))
+    trainer.fit(dataset, state, bucket_ids=bucket_ids)
+
   Attributes:
     config: DP mechanism configuration.
     performance_flags: Performance-only flags (if ``microbatch_size`` is set, it
-      must divide ``minibatch_size``).
+      must divide every ``minibatch_size``).
     loss_fn: Per-example loss function matching ``training.LossFn``.
     optimizer: Plain Optax or ``AugmentedGradientTransformation`` optimizer.
-    minibatch_size: Fixed batch size passed to each :meth:`grad_accum` call.
-    padding_example: Optional single-example template for zero-padded slots.
+    minibatch_size: Batch size per :meth:`grad_accum` call (one ``int``, or one
+      size per bucket).
+    padding_example: Optional zero-padding template (leave ``None`` for
+      variable-shape buckets).
   """
 
   config: execution_plan.ExecutionPlanConfig
@@ -87,15 +127,21 @@ class DPTrainer:
       aug_optimizers.AugmentedGradientTransformation
       | optax.GradientTransformation
   )
-  minibatch_size: int
+  minibatch_size: int | Sequence[int]
   padding_example: Any = None
 
   def __post_init__(self):
-    _validate.positive(minibatch_size=self.minibatch_size)
+    sizes = (
+        self.minibatch_size
+        if isinstance(self.minibatch_size, Sequence)
+        else (self.minibatch_size,)
+    )
+    _validate.ndim(1, minibatch_size=sizes)
+    _validate.non_empty(minibatch_size=sizes)
+    _validate.positive(minibatch_size=sizes)
     if (mb := self.performance_flags.microbatch_size) is not None:
-      _validate.divisible(
-          minibatch_size=self.minibatch_size, microbatch_size=mb
-      )
+      for size in sizes:
+        _validate.divisible(minibatch_size=size, microbatch_size=mb)
     # Build eagerly to fail fast on invalid configs and avoid tracing make().
     _ = self.plan
 
@@ -194,23 +240,91 @@ class DPTrainer:
       state: training.TrainingState,
       *,
       callback: training.CallbackFn | None = None,
+      bucket_ids: np.typing.ArrayLike | None = None,
   ) -> training.TrainingState:
-    """Runs the end-to-end DP training loop from ``state.step``."""
+    """Runs the end-to-end DP training loop from ``state.step``.
+
+    Args:
+      dataset: The training dataset, either a PyTree of arrays whose first axis
+        is the example dimension, or a ``grain.MapDataset`` (or
+        ``grain.RandomAccessDataSource``) whose elements are single-example
+        PyTrees.
+      state: Initial or resumed ``TrainingState`` (e.g., from :meth:`init`).
+        Training continues from ``state.step`` without loading the skipped
+        batches. Its buffers are donated, so copy any arrays you want to keep
+        before calling ``fit``.
+      callback: Called after each step as ``callback(step, state, aux)``, where
+        ``step`` is a Python int and ``aux`` concatenates the per-example
+        outputs of the step's minibatches. When bucketing, ``aux`` rows are
+        ordered by bucket rather than sampled order, and every leaf returned by
+        ``loss_fn`` must have a bucket-independent shape.
+      bucket_ids: Optional 1D array (non-negative integers of length
+        ``num_examples``) indicating bucket IDs for each example. Buckets are
+        pre-defined and IDs are pre-computed indexing which bucket each example
+        belongs to. Records in the same bucket must share one PyTree structure,
+        shape, and dtype. If given, ``minibatch_size`` can be a sequence (one
+        size per bucket) or an ``int`` (same for all buckets); if omitted, all
+        examples share one bucket.
+
+    Returns:
+      Final ``TrainingState``.
+    """
     _validate.jitted(False)
-    num_examples, padding_example = _data_loading.prepare_dataset(
+    num_examples, default_pad = _data_loading.prepare_dataset(
         dataset, self.padding_example
     )
     public_num_examples = getattr(self.config, 'num_examples', None)
     if public_num_examples is not None:
       _validate.equal(public_num_examples, num_examples=num_examples)
 
+    has_buckets = bucket_ids is not None
+    if not has_buckets:
+      if isinstance(self.minibatch_size, Sequence):
+        raise ValueError('Sequence minibatch_size requires bucket_ids.')
+      # Without bucket_ids, all examples share bucket 0 (a zero-memory view).
+      bucket_ids = np.broadcast_to(0, num_examples)
+      unique_ids = first_idx = np.zeros(1, dtype=int)
+    else:
+      bucket_ids = np.asarray(bucket_ids)
+      if not np.issubdtype(bucket_ids.dtype, np.integer):
+        raise ValueError(
+            f'Expected integer bucket_ids, got dtype {bucket_ids.dtype}.'
+        )
+      _validate.equal((num_examples,), bucket_ids_shape=bucket_ids.shape)
+      _validate.equal_across_hosts(bucket_ids=bucket_ids)
+      unique_ids, first_idx = np.unique(bucket_ids, return_index=True)
+
+    if isinstance(self.minibatch_size, Sequence):
+      _validate.in_range(
+          0, len(self.minibatch_size), closed='left', bucket_ids=unique_ids
+      )
+      sizes = self.minibatch_size
+    else:
+      _validate.non_negative(bucket_ids=unique_ids)
+      sizes = (self.minibatch_size,)
+
+    # MapDataset records may differ in shape across buckets: infer one zero
+    # template per bucket, or verify explicit padding_example matches each one.
+    pads = {}
+    if has_buckets and _data_loading.is_map_dataset(dataset):
+      for b, i in zip(unique_ids.tolist(), first_idx.tolist()):
+        if self.padding_example is None:
+          pads[b] = jax.tree.map(np.zeros_like, dataset[i])
+        else:
+          record = jax.tree.map(lambda x: np.expand_dims(x, 0), dataset[i])
+          _validate.batched(record, self.padding_example)
+
     rng = _random.default_rng(int(state.batch_seed.item()))
     init_accum = _make_accum_initializer(
         state.params, self.performance_flags.dtype
     )
-    sharding = _compilation.batch_sharding(
-        self.performance_flags.batch_axis_name
-    )
+    axis_name = self.performance_flags.batch_axis_name
+    sharding = _compilation.batch_sharding(axis_name)
+    if sharding is not None and axis_name is not None:
+      axes = (axis_name,) if isinstance(axis_name, str) else axis_name
+      num_shards = math.prod(sharding.mesh.shape[a] for a in axes)
+      for size in sizes:
+        _validate.divisible(minibatch_size=size, num_batch_shards=num_shards)
 
     with _compilation.hoist_closed_over_constants():
       # Fast-forward to state.step on resume without loading skipped batches.
@@ -227,16 +341,19 @@ class DPTrainer:
         # meshes both keep param shardings without complicating update_step.
         accum = init_accum(state.params)
         minibatch_aux_list: list[training.PerExampleAux] = []
-        minibatches = batch_selection.split_and_pad_global_batch(
+        minibatches = _iter_bucketed_minibatches(
             indices,
+            bucket_ids,
             self.minibatch_size,
             microbatch_size=self.performance_flags.microbatch_size,
         )
-        for minibatch_idx, minibatch_indices in enumerate(minibatches):
+        for minibatch_idx, (bucket, minibatch_indices) in enumerate(
+            minibatches
+        ):
           minibatch, is_pad = _data_loading.load_batch(
               dataset,
               minibatch_indices,
-              padding_example=padding_example,
+              padding_example=pads.get(bucket, default_pad),
               sharding=sharding,
           )
           accum, minibatch_aux = self.grad_accum(
