@@ -362,7 +362,7 @@ def clip_and_round_to_grid(
 
   If clipping and scaling are exact, the integer L2 norm is at most
   ``grid_scale``. Floating-point error in those steps can make the norm
-  exceed this bound, for example with float32 gradients on a fine grid.
+  exceed this bound, for example with ``float32`` gradients on a fine grid.
 
   This function is designed to be used with :func:`jax.vmap` to process a batch
   of per-example gradients.
