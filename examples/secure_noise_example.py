@@ -143,9 +143,9 @@ def main(_):
       grid_scale=GRID_SCALE,
   )
 
-  # The noise multiplier is relative to the L2 sensitivity. Since each rounded
-  # per-example gradient has integer L2 norm at most GRID_SCALE, the L2
-  # sensitivity of the sum (under add/remove) is GRID_SCALE.
+  # This calibration assumes each rounded gradient has L2 norm at most
+  # GRID_SCALE. Floating-point error during clipping and grid scaling can
+  # exceed that bound (see clip_and_round_to_grid).
   discrete_sigma = NOISE_MULTIPLIER * grad_fn.sensitivity()
 
   @jax.jit
