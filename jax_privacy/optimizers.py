@@ -55,7 +55,10 @@ from typing import Callable, NamedTuple, Protocol
 
 import jax
 from jax import numpy as jnp
+from jax_privacy.experimental import prism as prism_module
 import optax
+
+prism = prism_module.prism
 
 
 class PreClippingTransform(Protocol):
