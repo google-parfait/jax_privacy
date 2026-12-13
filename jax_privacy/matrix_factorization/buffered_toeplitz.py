@@ -556,7 +556,7 @@ class LossFn:
       loss.
     penalty_multipliers: A dict of multipliers (default 1.0) applied to the
       individual penalties returned by
-      :meth:`~jax_privacy.matrix_factorization.buffered_toeplitz.ObjectiveState.compute_penalties`.
+      :meth:`~jax_privacy.matrix_factorization.buffered_toeplitz.LossFn.compute_penalties`.
     max_second_coef: The maximum value of the second Toeplitz coefficient, which
       is equal to sum(output_scale).
     min_theta_gap: The minimum gap between buf_decay parameters allowed by the

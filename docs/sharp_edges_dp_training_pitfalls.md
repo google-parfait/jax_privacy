@@ -327,7 +327,7 @@ method:
 
 ```python
 # Fields are public configuration -- data-independent, safe to release.
-strategy = jax_privacy.CyclicPoissonSampling(
+strategy = jax_privacy.batch_selection.CyclicPoissonSampling(
     sampling_prob=0.01,
     iterations=1000,
     cycle_length=1,
