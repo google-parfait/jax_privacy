@@ -669,6 +669,29 @@ class DeltaFromEpsilonAndSamplesTest(parameterized.TestCase):
     )
     self.assertEqual(delta, 1.0)
 
+  def test_composition_matches_per_sample_deltas(self):
+    """Unsorted samples and counts match one-sample-at-a-time deltas."""
+    rng = np.random.default_rng(1)
+    privacy_loss = rng.normal(loc=1.0, scale=2.0, size=50)
+    privacy_loss[10] = privacy_loss[3]  # Repeated losses.
+    counts = rng.integers(1, 10, size=50)
+    accountant = dp_accounting.pld.PLDAccountant().compose(
+        dp_accounting.SelfComposedDpEvent(dp_accounting.GaussianDpEvent(1.5), 4)
+    )
+    epsilon = 0.5
+
+    actual = delta_calculation.delta_from_epsilon_and_samples(
+        epsilon,
+        _PrivacyLossSamples(privacy_loss, counts),
+        other_event=accountant,
+    )
+
+    expected = np.average(
+        [accountant.get_delta(epsilon - loss) for loss in privacy_loss],
+        weights=counts,
+    )
+    np.testing.assert_allclose(actual, expected, rtol=1e-12)
+
   def test_gaussian_mc_with_gaussian_pld(self):
     # Composing MC and PLD matches PLD alone.
     rng = np.random.default_rng(0)
