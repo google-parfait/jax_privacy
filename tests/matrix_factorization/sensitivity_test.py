@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import jax
@@ -90,7 +92,7 @@ class SensitivityTest(parameterized.TestCase):
     self.assertEqual(minsep_true_max_participations(n=4, min_sep=4), 1)
 
 
-class MaxLinearFnTest(absltest.TestCase):
+class MaxLinearFnTest(parameterized.TestCase):
   """Tests for max_participation_for_linear_fn."""
 
   def test_zero_separation_selects_all(self):
@@ -110,6 +112,32 @@ class MaxLinearFnTest(absltest.TestCase):
         x, min_sep=2, max_participations=2
     )
     self.assertEqual(val, 2.0)
+
+  @parameterized.parameters(
+      (30, 1, None),
+      (30, 3, None),
+      (30, 3, 4),
+      (7, 2, 100),
+      (1, 1, None),
+      (1, 5, None),
+      (64, 1, 0),
+  )
+  def test_lax_loop_matches_python_loop(self, n, min_sep, max_participations):
+    x = jnp.asarray(np.random.default_rng(n).normal(size=n), jnp.float32)
+    expected = sensitivity_lib.max_participation_for_linear_fn(
+        x, min_sep, max_participations
+    )
+    with mock.patch.object(sensitivity_lib, '_MAX_UNROLLED_PARTICIPATIONS', -1):
+      actual = sensitivity_lib.max_participation_for_linear_fn(
+          x, min_sep, max_participations
+      )
+    np.testing.assert_array_equal(actual, expected)
+
+  def test_many_participations_compile_under_jit(self):
+    # A Python loop would unroll 4096 steps, taking minutes to compile.
+    x = jnp.ones(4096)
+    value = jax.jit(sensitivity_lib.max_participation_for_linear_fn)(x)
+    self.assertEqual(value, 4096.0)
 
   def test_no_participations(self):
     x = jnp.array([1.0, 1.0, 1.0, 1.0])
