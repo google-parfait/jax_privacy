@@ -271,17 +271,21 @@ def with_sharding_specs(
 
   @jax.jit
   def update_fn(updates, state, params=None):
-    del params
     _validate.explicit_mesh(status=False)
 
-    def _update(updates):
+    def _update(updates_and_params):
+      updates, params = updates_and_params
       # Trace transform.init inside explicit_axes to read the Explicit state
       # PartitionSpecs from types; @jax.jit DCEs the unused init ops.
       state_specs = jax.tree.map(
           lambda x: jax.typeof(x).sharding.spec, transform.init(updates)
       )
-      return transform.update(updates, jax.sharding.reshard(state, state_specs))
+      resharded = jax.sharding.reshard(state, state_specs)
+      return transform.update(updates, resharded, params=params)
 
-    return jax.sharding.explicit_axes(_update, in_sharding=(specs,))(updates)
+    in_sharding = ((specs, None if params is None else specs),)
+    return jax.sharding.explicit_axes(_update, in_sharding=in_sharding)(
+        (updates, params)
+    )
 
   return transform._replace(init=init_fn, update=update_fn)

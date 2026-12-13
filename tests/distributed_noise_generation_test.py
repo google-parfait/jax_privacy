@@ -18,11 +18,13 @@ import chex
 import jax
 import jax.numpy as jnp
 from jax_privacy import noise_addition
+from jax_privacy import optimizers
 from jax_privacy import sharding_utils
 from jax_privacy.matrix_factorization import buffered_toeplitz
 from jax_privacy.matrix_factorization import streaming_matrix
 from jax_privacy.matrix_factorization import toeplitz
 import numpy as np
+import optax
 
 
 # pylint: disable=invalid-name
@@ -255,6 +257,26 @@ class ShardedNoiseGenerationTest(parameterized.TestCase):
           params, state
       )
       self.assertEqual(noisy_grads.sharding, sharding)
+
+  @parameterized.parameters(False, True)
+  def test_with_sharding_specs_update_passes_params(self, augmented):
+    optimizer = optax.adamw(0.1, weight_decay=0.5)
+    if augmented:
+      optimizer = optimizers.scale_then_privatize(optimizer)
+    mesh = jax.make_mesh(
+        (4, 2), ('x', 'y'), axis_types=(jax.sharding.AxisType.Auto,) * 2
+    )
+    with jax.set_mesh(mesh):
+      sharding = jax.sharding.NamedSharding(
+          mesh, jax.sharding.PartitionSpec('x', 'y')
+      )
+      params = jax.device_put(jnp.ones((8, 4)), sharding)
+      grads = jax.device_put(jnp.full((8, 4), 0.5), sharding)
+      wrapped = sharding_utils.with_sharding_specs(optimizer, sharding)
+      state = wrapped.init(params)
+      updates, _ = jax.jit(wrapped.update)(grads, state, params)
+      expected, _ = optimizer.update(grads, optimizer.init(params), params)
+      np.testing.assert_allclose(updates, expected, rtol=1e-6)
 
   def test_with_sharding_specs_invalid_setup_raises(self):
     pspec = jax.sharding.PartitionSpec('x', 'y')
