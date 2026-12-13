@@ -17,6 +17,8 @@
 # may occur. If `jax` is installed via a pip package, it should already be
 # optimized.
 
+from unittest import mock
+
 from absl.testing import absltest
 from absl.testing import parameterized
 import dp_accounting
@@ -224,6 +226,21 @@ class ToeplitzTest(parameterized.TestCase):
         jnp.zeros(n).at[: len(coef)].set(coef)
     )
     np.testing.assert_allclose(x, np.linalg.solve(C, b), atol=1e-6)
+
+  def test_solve_banded_reuses_compiled_scan_for_equal_shapes(self):
+    """Repeated eager calls with equal shapes should not re-trace the scan."""
+    coef = jnp.array([1.0, 0.5, 0.25])
+    # Use shapes not seen elsewhere in this file so the jit cache starts empty.
+    rhs = jnp.arange(37.0)
+    with mock.patch.object(
+        toeplitz,
+        'inverse_as_streaming_matrix',
+        wraps=toeplitz.inverse_as_streaming_matrix,
+    ) as spy:
+      first = toeplitz.solve_banded(coef, rhs)
+      second = toeplitz.solve_banded(coef * 2, rhs)
+      self.assertEqual(spy.call_count, 1)
+    np.testing.assert_allclose(second, first / 2, rtol=1e-5)
 
   @hypothesis.given(
       lhs_coef=st.sampled_from(COEFS),
