@@ -28,6 +28,7 @@ from . import training
 # Carefully selected member imports for the top-level public API.
 from .clipping import clipped_grad
 from .execution_plan import BandMFConfig
+from .execution_plan import BLTConfig
 from .execution_plan import PerformanceFlags
 from .training import DPTrainer
 
