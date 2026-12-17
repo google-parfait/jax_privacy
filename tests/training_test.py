@@ -27,6 +27,7 @@ from jax_privacy import _validate
 from jax_privacy import batch_selection
 from jax_privacy import execution_plan
 from jax_privacy import noise_addition
+from jax_privacy import optimizers
 from jax_privacy import training
 import numpy as np
 import optax
@@ -369,6 +370,27 @@ class BatchIteratorTest(parameterized.TestCase):
       # Guarantee 2: 1 template read (-1) + 1 read per batch position.
       self.assertCountEqual(calls, [-1, *indices.tolist()])
 
+  @parameterized.named_parameters(*_DATASET_TYPES)
+  def test_load_batch(self, to_dataset):
+    raw = {
+        'x': np.arange(12, dtype=np.float32).reshape((4, 3)) + 1.0,
+        'y': np.arange(4, dtype=np.int32) + 10,
+    }
+    dataset = to_dataset(raw)
+    _, padding_example = _data_loading.prepare_dataset(dataset)
+    indices = np.array([2, -1, 0, -1])
+    batch, is_pad = _data_loading.load_batch(
+        dataset, indices, padding_example=padding_example
+    )
+    np.testing.assert_array_equal(is_pad, [False, True, False, True])
+    np.testing.assert_allclose(batch['x'][0], raw['x'][2])
+    np.testing.assert_allclose(batch['x'][2], raw['x'][0])
+    np.testing.assert_allclose(batch['x'][1::2], np.zeros((2, 3)))
+    np.testing.assert_array_equal(batch['y'], [raw['y'][2], 0, raw['y'][0], 0])
+    if _data_loading.is_map_dataset(dataset):
+      with self.assertRaisesRegex(ValueError, 'padding_example'):
+        _data_loading.load_batch(dataset, indices, padding_example=None)
+
 
 class DPTrainerTest(parameterized.TestCase):
   """Tests for the DPTrainer class."""
@@ -563,6 +585,40 @@ class DPTrainerTest(parameterized.TestCase):
 
     self.assertLen(callback_log, iterations)
     self.assertEqual([s for s, _ in callback_log], [1, 2, 3])
+
+  def test_callback_grad_norms_use_pre_clipping_transform(self):
+    def loss_fn(params, batch, prng):
+      del prng
+      return 0.5 * jnp.sum((params - batch) ** 2), {}
+
+    config = execution_plan.BandMFConfig.default(
+        num_bands=1,
+        iterations=1,
+        expected_participations=1,
+        l2_clip_norm=1.0,
+        noise_multiplier=0.0,
+    )
+    # With v_0 = 0 and eps = 0.25, scale_then_privatize multiplies step-1
+    # gradients by 4.0, turning raw norms [0.2, 0.5, 3.0] into the clipped
+    # norms [0.8, 2.0, 12.0]; slot 3 is padding (NaN).
+    seen = []
+    trainer = training.DPTrainer(
+        config=config,
+        loss_fn=loss_fn,
+        optimizer=optimizers.scale_then_privatize(optax.adamw(1e-2), eps=0.25),
+        compilation_strategy=training.PadToMultiple(multiple=4),
+    )
+    trainer.fit(
+        np.array([[0.2, 0.0], [0.0, 0.5], [3.0, 0.0]], dtype=np.float32),
+        trainer.init(jnp.zeros(2), rng=0),
+        callback=lambda step, state, aux: seen.append(aux),
+    )
+    self.assertLen(seen, 1)
+    # Batch selection permutes examples, so sort before comparing (np.sort puts
+    # NaN last); assert_allclose treats NaNs in matching positions as equal.
+    np.testing.assert_allclose(
+        np.sort(seen[0].grad_norms), [0.8, 2.0, 12.0, np.nan], rtol=1e-6
+    )
 
   def test_padding_multiple(self):
     """Training should work with padding_multiple set."""
@@ -923,7 +979,9 @@ class DPTrainerInitTest(parameterized.TestCase):
   ):
     """init(rng=...) seeds each stream in isolation and draws fresh on None."""
     params = jnp.array([1.0, 2.0])
-    dataset = np.arange(16, dtype=np.float32).reshape((8, 2))
+    # Non-collinear examples prevent gradient clipping from collapsing distinct
+    # batches onto identical updates (causing spurious fit() == fit() flakes).
+    dataset = np.random.default_rng(0).normal(size=(16, 2)).astype(np.float32)
     config = _make_config(
         iterations=4,
         noise_multiplier=noise,

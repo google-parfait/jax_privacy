@@ -16,13 +16,17 @@
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import dp_accounting
 import jax
+import jax.numpy as jnp
 from jax_privacy import batch_selection
+from jax_privacy.experimental.monte_carlo import delta_calculation
 from jax_privacy.experimental.monte_carlo import jax_privacy_loss_samples
 import numpy as np
 import scipy.stats
 
 jax.config.update('jax_enable_x64', True)
+jax.config.update('jax_num_cpu_devices', 2)
 
 _C_COL = np.array([0.5, 0.25], dtype=np.float64)
 _SIGMA = 1.0
@@ -113,16 +117,61 @@ class JaxPrivacyLossSamplesTest(parameterized.TestCase):
       np.testing.assert_array_equal(neg.privacy_loss, ref_neg.privacy_loss)
       np.testing.assert_array_equal(neg.counts, ref_neg.counts)
 
-    # Non-dividing num_samples rounds up to a whole multiple of microbatch_size.
+    # Non-dividing num_samples rounds up to a whole multiple of microbatch_size,
+    # and microbatch_size rounds up to a multiple of jax.device_count() (2).
+    for call_kwargs, expected in (
+        (dict(num_samples=100, microbatch_size=64), 128),
+        (dict(num_samples=5, microbatch_size=3), 8),
+        (dict(num_samples=1), 2),
+    ):
+      pos, neg = jax_privacy_loss_samples.privacy_loss_samples(
+          strategy,
+          _SIGMA,
+          _C_COL,
+          jax.random.PRNGKey(7),
+          **(kwargs | call_kwargs),
+      )
+      self.assertEqual(pos.num_samples, expected)
+      self.assertEqual(neg.num_samples, expected)
+
+  @parameterized.parameters(*_STRATEGIES)
+  def test_sharded_matches_single_device(self, strategy):
+    self.assertEqual(jax.device_count(), 2)
+    kwargs = dict(num_samples=64, grid_lo=-30.0, grid_hi=30.0, grid_size=601)
+    key = jax.random.key(11)
     pos, neg = jax_privacy_loss_samples.privacy_loss_samples(
-        strategy,
-        _SIGMA,
-        _C_COL,
-        jax.random.PRNGKey(7),
-        **(kwargs | dict(num_samples=100, microbatch_size=64)),
+        strategy, _SIGMA, jnp.asarray(_C_COL), key, microbatch_size=16, **kwargs
     )
-    self.assertEqual(pos.num_samples, 128)
-    self.assertEqual(neg.num_samples, 128)
+    single_device = jax.devices()[:1]
+    with (
+        absltest.mock.patch.object(jax, 'devices', return_value=single_device),
+        absltest.mock.patch.object(jax, 'device_count', return_value=1),
+    ):
+      ref_pos, ref_neg = jax_privacy_loss_samples.privacy_loss_samples(
+          strategy, _SIGMA, _C_COL, key, microbatch_size=64, **kwargs
+      )
+    np.testing.assert_array_equal(pos.privacy_loss, ref_pos.privacy_loss)
+    np.testing.assert_array_equal(pos.counts, ref_pos.counts)
+    np.testing.assert_array_equal(neg.privacy_loss, ref_neg.privacy_loss)
+    np.testing.assert_array_equal(neg.counts, ref_neg.counts)
+
+  def test_sharded_hlo_uses_all_reduce_without_all_gather(self):
+    grid = np.r_[np.linspace(-30.0, 30.0, 601), np.inf]
+    hlo = (
+        jax_privacy_loss_samples._sample_losses_and_bin.lower(
+            _STRATEGIES[0],
+            _SIGMA,
+            _C_COL,
+            grid,
+            jax.random.key(0),
+            num_samples=64,
+            microbatch_size=16,
+        )
+        .compile()
+        .as_text()
+    )
+    self.assertIn('all-reduce(', hlo)
+    self.assertNotIn('all-gather(', hlo)
 
   @parameterized.parameters(
       dict(num_samples=0),
@@ -140,6 +189,141 @@ class JaxPrivacyLossSamplesTest(parameterized.TestCase):
     )
     with self.assertRaises(ValueError):
       jax_privacy_loss_samples.privacy_loss_samples(**(defaults | kwargs))
+
+
+class CalibrateNoiseMultiplierTest(parameterized.TestCase):
+
+  def _calibrate(self, **kwargs):
+    # Reuse (MinSepRandomAllocation(1, 1, 1), microbatch_size=2000, grid_size=5)
+    # from test_matches_gaussian_bin_probabilities to hit the XLA JIT cache.
+    # At epsilon=2.0 on this grid, noise multipliers >= 4.0 have empirical
+    # delta 0 and <= 0.1 have empirical delta 1.
+    defaults = dict(
+        epsilon=2.0,
+        delta=0.1,
+        strategy=batch_selection.MinSepRandomAllocation(1, 1, 1),
+        noise_multipliers=[5.0, 4.0, 0.1, 0.05],
+        c_col=np.array([1.0]),
+        key=jax.random.PRNGKey(0),
+        num_samples=2000,
+        microbatch_size=2000,
+        grid_lo=-0.5,
+        grid_hi=3.5,
+        grid_size=5,
+    )
+    return jax_privacy_loss_samples.calibrate_noise_multiplier(
+        **(defaults | kwargs)
+    )
+
+  @parameterized.named_parameters(
+      ('stops_at_first_failure', [5.0, 4.0, 0.1, 0.05], 4.0, 3),
+      ('array_with_ties_all_pass', np.array([5.0, 5.0, 4.0]), 4.0, 3),
+  )
+  def test_lazily_evaluates_once_per_reached_candidate(
+      self, noise_multipliers, expected_nm, expected_calls
+  ):
+    with absltest.mock.patch.object(
+        jax_privacy_loss_samples,
+        'privacy_loss_samples',
+        wraps=jax_privacy_loss_samples.privacy_loss_samples,
+        autospec=True,
+    ) as spy:
+      passes, best_nm = self._calibrate(noise_multipliers=noise_multipliers)
+    self.assertTrue(passes)
+    self.assertEqual(best_nm, expected_nm)
+    self.assertEqual(spy.call_count, expected_calls)
+    keys = [np.asarray(call.args[3]).tobytes() for call in spy.call_args_list]
+    self.assertLen(set(keys), expected_calls)
+
+  def test_first_candidate_fails_returns_base_delta_without_continuing(self):
+    with absltest.mock.patch.object(
+        jax_privacy_loss_samples,
+        'privacy_loss_samples',
+        wraps=jax_privacy_loss_samples.privacy_loss_samples,
+        autospec=True,
+    ) as spy:
+      passes, fallback_delta = self._calibrate(noise_multipliers=[0.1, 0.05])
+    self.assertFalse(passes)
+    self.assertAlmostEqual(
+        fallback_delta,
+        delta_calculation.get_base_delta(2000, target_delta=0.1),
+    )
+    self.assertEqual(spy.call_count, 1)
+
+  def test_rounds_num_samples_before_computing_base_delta(self):
+    # 3000 with microbatch_size=2000 rounds up to 4000 (two full microbatches).
+    with absltest.mock.patch.object(
+        jax_privacy_loss_samples,
+        'privacy_loss_samples',
+        wraps=jax_privacy_loss_samples.privacy_loss_samples,
+        autospec=True,
+    ) as spy:
+      passes, fallback_delta = self._calibrate(
+          noise_multipliers=[0.1], num_samples=3000, microbatch_size=2000
+      )
+    self.assertFalse(passes)
+    self.assertAlmostEqual(
+        fallback_delta,
+        delta_calculation.get_base_delta(4000, target_delta=0.1),
+    )
+    self.assertEqual(spy.call_args.kwargs['num_samples'], 4000)
+    self.assertEqual(spy.call_args.kwargs['microbatch_size'], 2000)
+
+  def test_forwards_other_event(self):
+    with absltest.mock.patch.object(
+        jax_privacy_loss_samples,
+        'privacy_loss_samples',
+        wraps=jax_privacy_loss_samples.privacy_loss_samples,
+        autospec=True,
+    ) as spy:
+      passes, _ = self._calibrate(
+          noise_multipliers=[5.0, 4.0],
+          other_event=dp_accounting.NonPrivateDpEvent(),
+      )
+    self.assertFalse(passes)
+    self.assertEqual(spy.call_count, 1)
+
+    passes, best_nm = self._calibrate(
+        noise_multipliers=[5.0, 4.0],
+        other_event=[
+            dp_accounting.NoOpDpEvent(),
+            dp_accounting.NonPrivateDpEvent(),
+        ],
+    )
+    self.assertTrue(passes)
+    self.assertEqual(best_nm, 5.0)
+
+  @parameterized.named_parameters(
+      ('non_positive_num_samples', dict(num_samples=0)),
+      ('non_positive_microbatch_size', dict(microbatch_size=0)),
+      ('non_positive_grid_size', dict(grid_size=0)),
+      ('num_samples_too_small_for_delta', dict(num_samples=10, delta=1e-5)),
+      ('empty_noise_multipliers', dict(noise_multipliers=[])),
+      ('non_1d_noise_multipliers', dict(noise_multipliers=[[2.0, 1.0]])),
+      ('increasing_sequence', dict(noise_multipliers=[0.3, 1.0])),
+      ('increasing_array', dict(noise_multipliers=np.array([0.3, 1.0]))),
+      ('nan_noise_multiplier', dict(noise_multipliers=[1.0, np.nan])),
+      ('infinite_noise_multiplier', dict(noise_multipliers=[np.inf, 1.0])),
+      ('non_positive_noise_multiplier', dict(noise_multipliers=[1.0, 0.0])),
+      ('negative_epsilon', dict(epsilon=-0.1)),
+      ('invalid_delta', dict(delta=0.0)),
+      (
+          'unsupported_strategy',
+          dict(strategy=batch_selection.CyclicPoissonSampling(0.5, 12)),
+      ),
+      (
+          'other_event_sequence_length_mismatch',
+          dict(other_event=[dp_accounting.NoOpDpEvent()]),
+      ),
+      ('empty_other_event_sequence', dict(other_event=[])),
+  )
+  def test_invalid_inputs_fail_before_sampling(self, kwargs):
+    with absltest.mock.patch.object(
+        jax_privacy_loss_samples, 'privacy_loss_samples', autospec=True
+    ) as mock_pls:
+      with self.assertRaises(ValueError):
+        self._calibrate(**kwargs)
+    mock_pls.assert_not_called()
 
 
 if __name__ == '__main__':

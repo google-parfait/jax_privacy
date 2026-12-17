@@ -593,15 +593,14 @@ def generate_sample(
         num_samples=num_samples,
     )
   elif isinstance(strategy, batch_selection.BMinSepSampling):
-    if dataset_size is None and strategy.truncated_batch_size is not None:
-      raise ValueError(
-          'dataset_size must be set if '
-          'strategy.truncated_batch_size is not None.'
+    if strategy.truncated_batch_size is not None:
+      _validate.not_none(
+          'Required when strategy.truncated_batch_size is set.',
+          dataset_size=dataset_size,
       )
+      _validate.positive(truncated_batch_size=strategy.truncated_batch_size)
     if dataset_size is not None:
       _validate.positive(dataset_size=dataset_size)
-    if strategy.truncated_batch_size is not None:
-      _validate.positive(truncated_batch_size=strategy.truncated_batch_size)
     mode, aux = _sample_b_min_sep_modes(
         strategy=strategy,
         c_col=c_col,

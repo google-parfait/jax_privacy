@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import math
 
 from absl.testing import absltest
@@ -145,9 +146,54 @@ class PrivacyLossSamplesTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'different support_bound'):
       delta_calculation.merge_privacy_loss_samples(s1, s2)
 
-  def test_merge_privacy_loss_samples_rejects_empty_args(self):
-    with self.assertRaisesRegex(ValueError, 'At least one'):
-      delta_calculation.merge_privacy_loss_samples()
+  def test_merge_privacy_loss_samples_zero_arguments(self):
+    empty = delta_calculation.merge_privacy_loss_samples()
+    np.testing.assert_array_equal(empty.privacy_loss, [])
+    np.testing.assert_array_equal(empty.counts, [])
+    self.assertIsNone(empty.log_weights)
+    self.assertEqual(empty.num_samples, 0)
+
+  def test_merge_privacy_loss_samples_two_empty_sets(self):
+    e1 = _PrivacyLossSamples([], support_bound=0.25)
+    e2 = _PrivacyLossSamples([], log_weights=[], support_bound=0.5)
+    merged = delta_calculation.merge_privacy_loss_samples(e1, e2)
+    np.testing.assert_array_equal(merged.privacy_loss, [])
+    np.testing.assert_array_equal(merged.counts, [])
+    self.assertIsNone(merged.log_weights)
+    self.assertEqual(merged.num_samples, 0)
+
+  def test_merge_privacy_loss_samples_empty_is_identity_with_wildcard_bound(
+      self,
+  ):
+    empty = delta_calculation.merge_privacy_loss_samples()
+
+    weighted = _PrivacyLossSamples(
+        [1.0, 2.0],
+        counts=[2, 3],
+        log_weights=[-0.5, -1.0],
+        support_bound=0.25,
+    )
+    for to_merge in (
+        [empty, weighted],
+        [weighted, empty],
+        [empty, weighted, empty],
+    ):
+      merged = delta_calculation.merge_privacy_loss_samples(*to_merge)
+      np.testing.assert_array_equal(merged.privacy_loss, weighted.privacy_loss)
+      np.testing.assert_array_equal(merged.counts, weighted.counts)
+      np.testing.assert_allclose(merged.log_weights, weighted.log_weights)
+      self.assertEqual(merged.support_bound, weighted.support_bound)
+
+    unweighted = _PrivacyLossSamples([1.5], counts=[4], support_bound=0.4)
+    merged_unweighted = delta_calculation.merge_privacy_loss_samples(
+        empty, unweighted
+    )
+    np.testing.assert_array_equal(
+        merged_unweighted.privacy_loss, unweighted.privacy_loss
+    )
+    np.testing.assert_array_equal(merged_unweighted.counts, unweighted.counts)
+    self.assertIsNone(merged_unweighted.log_weights)
+    self.assertEqual(merged_unweighted.support_bound, unweighted.support_bound)
 
   def test_merge_privacy_loss_samples_thousands_of_instances_is_stable(self):
     rng = np.random.default_rng(0x5EED)
@@ -865,23 +911,298 @@ class PerformCalibrationFromSamplesTest(parameterized.TestCase):
     )
     self.assertEqual(result, (True, 1))
 
+  def test_lazy_iterators_stop_at_first_failure(self):
+    pos_evaluated = []
+    neg_evaluated = []
+    other_evaluated = []
+
+    def pos_gen():
+      for i, sample in enumerate([self._PASS, self._PASS, self._FAIL]):
+        pos_evaluated.append(i)
+        yield sample
+      raise AssertionError('positive_samples evaluated past first failure')
+
+    def neg_gen():
+      for i, sample in enumerate([self._PASS, self._PASS]):
+        neg_evaluated.append(i)
+        yield sample
+      raise AssertionError('negative_samples evaluated on failing positive')
+
+    def other_gen():
+      for i in range(3):
+        other_evaluated.append(i)
+        yield dp_accounting.NoOpDpEvent()
+      raise AssertionError('other_event evaluated past first failure')
+
+    result = self._calibrate(
+        positive_samples=pos_gen(),
+        negative_samples=neg_gen(),
+        other_event=other_gen(),
+        base_delta=self._FAILURE_DELTA,
+    )
+    self.assertEqual(result, (True, 1))
+    self.assertEqual(pos_evaluated, [0, 1, 2])
+    self.assertEqual(neg_evaluated, [0, 1])
+    self.assertEqual(other_evaluated, [0, 1, 2])
+
+  def test_tee_paired_iterator_evaluates_once_per_reached_candidate(self):
+    evaluated = []
+
+    def pair_gen():
+      pairs = [
+          (self._PASS, self._PASS),
+          (self._PASS, self._FAIL),
+      ]
+      for i, pair in enumerate(pairs):
+        evaluated.append(i)
+        yield pair
+      raise AssertionError('pair_gen evaluated past first failure')
+
+    pos_pairs, neg_pairs = itertools.tee(pair_gen(), 2)
+    result = self._calibrate(
+        positive_samples=(pos for pos, _ in pos_pairs),
+        negative_samples=(neg for _, neg in neg_pairs),
+        base_delta=self._FAILURE_DELTA,
+    )
+    self.assertEqual(result, (True, 0))
+    self.assertEqual(evaluated, [0, 1])
+
+  def test_sequence_samples_with_lazy_other_event_infers_base_delta(self):
+    result = self._calibrate(
+        positive_samples=[self._PASS, self._PASS],
+        other_event=iter([
+            dp_accounting.NoOpDpEvent(),
+            dp_accounting.NonPrivateDpEvent(),
+        ]),
+    )
+    self.assertEqual(result, (True, 0))
+
+  def test_lazy_iterator_with_varying_bounds_and_explicit_base_delta(self):
+    target_delta = 1e-3
+    support_bounds = [0.01, 0.1, 1.0]
+    base_delta = target_delta / 2
+    counts = delta_calculation.minimum_samples_per_verification(
+        base_delta, target_delta, support_bounds
+    )
+    evaluated = []
+
+    def pos_gen():
+      losses = [1, 10]
+      for i, loss in enumerate(losses):
+        evaluated.append(i)
+        yield _point_mass(
+            loss, count=int(counts[i]), support_bound=support_bounds[i]
+        )
+      raise AssertionError('evaluated past failing candidate')
+
+    result = delta_calculation.perform_calibration_from_samples(
+        epsilon=1.0,
+        delta=target_delta,
+        positive_samples=pos_gen(),
+        base_delta=base_delta,
+    )
+    self.assertEqual(result, (True, 0))
+    self.assertEqual(evaluated, [0, 1])
+
+  def test_explicit_base_delta_returned_on_first_candidate_failure(self):
+    explicit_base_delta = 0.02
+    result = self._calibrate(
+        positive_samples=iter([self._FAIL]),
+        base_delta=explicit_base_delta,
+    )
+    self.assertEqual(result, (False, explicit_base_delta))
+
   @parameterized.named_parameters(
-      ('negative_samples_length', dict(negative_samples=[_PASS])),
+      ('later_sample_passes', 1),
+      ('later_sample_fails', 10),
+  )
+  def test_lazy_iterator_raises_when_later_support_bound_invalidates_earlier(
+      self, later_privacy_loss
+  ):
+    # Each element is individually sized to meet target_delta at base_delta, but
+    # introducing support_bound=1.0 on element 1 raises max_support_bound and
+    # invalidates element 0's smaller sample count jointly.
+    target_delta = 1e-3
+    base_delta = target_delta / 2
+    n0 = delta_calculation.minimum_samples_to_calibrate(
+        base_delta, target_delta, support_bound=0.01
+    )
+    n1 = delta_calculation.minimum_samples_to_calibrate(
+        base_delta, target_delta, support_bound=1.0
+    )
+    self.assertLessEqual(
+        delta_calculation.get_overall_delta(n0, base_delta, 0.01), target_delta
+    )
+    self.assertLessEqual(
+        delta_calculation.get_overall_delta(n1, base_delta, 1.0), target_delta
+    )
+    with self.assertRaisesRegex(ValueError, 'base_delta=.*too large'):
+      delta_calculation.perform_calibration_from_samples(
+          epsilon=1.0,
+          delta=target_delta,
+          positive_samples=iter([
+              _point_mass(1, count=n0, support_bound=0.01),
+              _point_mass(later_privacy_loss, count=n1, support_bound=1.0),
+          ]),
+          base_delta=base_delta,
+      )
+
+  def test_sequence_with_explicit_base_delta_validates_unreached_support_bound(
+      self,
+  ):
+    # Index 0 already fails empirically, so index 1 would not be reached in the
+    # loop, but its larger support_bound still invalidates base_delta eagerly.
+    target_delta = 1e-3
+    base_delta = target_delta / 2
+    n0 = delta_calculation.minimum_samples_to_calibrate(
+        base_delta, target_delta, support_bound=0.01
+    )
+    n1 = delta_calculation.minimum_samples_to_calibrate(
+        base_delta, target_delta, support_bound=1.0
+    )
+    with self.assertRaisesRegex(ValueError, 'base_delta=.*too large'):
+      delta_calculation.perform_calibration_from_samples(
+          epsilon=1.0,
+          delta=target_delta,
+          positive_samples=[
+              _point_mass(10, count=n0, support_bound=0.01),
+              _point_mass(1, count=n1, support_bound=1.0),
+          ],
+          base_delta=base_delta,
+      )
+
+  @parameterized.named_parameters(
+      ('empty_sequence', lambda: dict(positive_samples=[])),
+      (
+          'empty_iterator',
+          lambda: dict(
+              positive_samples=iter([]),
+              base_delta=PerformCalibrationFromSamplesTest._FAILURE_DELTA,
+          ),
+      ),
+      ('empty_negative_sequence', lambda: dict(negative_samples=[])),
+      (
+          'empty_negative_iterator',
+          lambda: dict(
+              negative_samples=iter([]),
+              base_delta=PerformCalibrationFromSamplesTest._FAILURE_DELTA,
+          ),
+      ),
+      ('empty_other_event_sequence', lambda: dict(other_event=[])),
+      ('empty_other_event_iterator', lambda: dict(other_event=iter([]))),
+      (
+          'negative_samples_length',
+          lambda: dict(negative_samples=[_point_mass(1)]),
+      ),
+      (
+          'longer_negative_sequence',
+          lambda: dict(negative_samples=[_point_mass(1)] * 3),
+      ),
+      (
+          'shorter_negative_iterator',
+          lambda: dict(
+              positive_samples=iter([_point_mass(1)] * 2),
+              negative_samples=iter([_point_mass(1)]),
+              base_delta=PerformCalibrationFromSamplesTest._FAILURE_DELTA,
+          ),
+      ),
+      (
+          'longer_negative_iterator',
+          lambda: dict(
+              positive_samples=iter([_point_mass(1)]),
+              negative_samples=iter([_point_mass(1)] * 2),
+              base_delta=PerformCalibrationFromSamplesTest._FAILURE_DELTA,
+          ),
+      ),
+      (
+          'longer_negative_iterator_trailing_none',
+          lambda: dict(
+              positive_samples=iter([_point_mass(1)]),
+              negative_samples=iter([_point_mass(1), None]),
+              base_delta=PerformCalibrationFromSamplesTest._FAILURE_DELTA,
+          ),
+      ),
+      (
+          'shorter_other_event_sequence',
+          lambda: dict(other_event=[dp_accounting.NoOpDpEvent()]),
+      ),
+      (
+          'longer_other_event_sequence',
+          lambda: dict(other_event=[dp_accounting.NoOpDpEvent()] * 3),
+      ),
+      (
+          'shorter_other_event_iterator',
+          lambda: dict(other_event=iter([dp_accounting.NoOpDpEvent()])),
+      ),
+      (
+          'longer_other_event_iterator',
+          lambda: dict(other_event=iter([dp_accounting.NoOpDpEvent()] * 3)),
+      ),
+      (
+          'non_sequence_positive_without_base_delta',
+          lambda: dict(positive_samples=iter([_point_mass(1)])),
+      ),
+      (
+          'non_sequence_negative_without_base_delta',
+          lambda: dict(negative_samples=iter([_point_mass(1)] * 2)),
+      ),
+      ('base_delta_non_positive', lambda: dict(base_delta=0.0)),
+      ('base_delta_at_least_delta', lambda: dict(base_delta=0.1)),
+      ('base_delta_too_large_for_samples', lambda: dict(base_delta=0.099)),
       (
           'support_bound_greater_than_one',
-          dict(positive_samples=[_point_mass(1, support_bound=1.5)] * 2),
+          lambda: dict(
+              positive_samples=[_point_mass(1, support_bound=1.5)] * 2
+          ),
       ),
       (
           'log_weights_with_other_event',
-          dict(
+          lambda: dict(
               positive_samples=[_point_mass(1, log_weight=0.0)] * 2,
               other_event=dp_accounting.NoOpDpEvent(),
           ),
       ),
   )
-  def test_raises(self, kwargs):
+  def test_raises(self, make_kwargs):
     with self.assertRaises(ValueError):
-      self._calibrate(**{'positive_samples': [self._PASS] * 2, **kwargs})
+      self._calibrate(**{'positive_samples': [self._PASS] * 2, **make_kwargs()})
+
+  @parameterized.named_parameters(
+      ('first_only_passes', [_PASS, _FAIL], None, None),
+      ('all_pass_with_none_neg', [_PASS, _PASS], [None, _PASS], None),
+      ('all_fail', [_FAIL, _FAIL], [_PASS, _PASS], None),
+      (
+          'negative_fails',
+          [_PASS, _PASS],
+          [_PASS, _FAIL],
+          dp_accounting.NoOpDpEvent(),
+      ),
+      (
+          'other_event_iterable_fails',
+          [_PASS, _PASS],
+          None,
+          [dp_accounting.NoOpDpEvent(), dp_accounting.NonPrivateDpEvent()],
+      ),
+  )
+  def test_iterable_matches_sequence_output(
+      self, positive_samples, negative_samples, other_event
+  ):
+    seq_result = self._calibrate(
+        positive_samples=positive_samples,
+        negative_samples=negative_samples,
+        other_event=other_event,
+    )
+    iter_result = self._calibrate(
+        positive_samples=iter(positive_samples),
+        negative_samples=(
+            iter(negative_samples) if negative_samples is not None else None
+        ),
+        other_event=(
+            iter(other_event) if isinstance(other_event, list) else other_event
+        ),
+        base_delta=self._FAILURE_DELTA,
+    )
+    self.assertEqual(iter_result, seq_result)
 
 
 if __name__ == '__main__':
