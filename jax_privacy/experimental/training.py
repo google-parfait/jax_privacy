@@ -35,7 +35,8 @@ Example Usage:
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+import concurrent.futures
 import dataclasses
 import functools
 import itertools
@@ -43,6 +44,7 @@ import math
 from typing import Any
 
 import jax
+from jax.experimental import multihost_utils
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -57,6 +59,8 @@ from .. import optimizers as aug_optimizers
 from .. import sharding_utils
 from .. import training
 
+_BUCKET_POOL = concurrent.futures.ThreadPoolExecutor()
+
 
 def _make_accum_initializer(params: training.Params, dtype: Any) -> Any:
   """Returns a jitted zero-accumulator initializer preserving param sharding."""
@@ -65,19 +69,67 @@ def _make_accum_initializer(params: training.Params, dtype: Any) -> Any:
   return jax.jit(zero, out_shardings=shardings)
 
 
+def _validate_bucket_ids(
+    bucket_ids: np.ndarray, num_buckets: int | None
+) -> None:
+  """Validates integer dtype and range of bucket IDs."""
+  _validate.ndim(1, bucket_ids=bucket_ids)
+  if not np.issubdtype(bucket_ids.dtype, np.integer):
+    raise ValueError(
+        f'Expected integer bucket_ids, got dtype {bucket_ids.dtype}.'
+    )
+  if bucket_ids.size:
+    bounds = np.array([bucket_ids.min(), bucket_ids.max()])
+    if num_buckets is not None:
+      _validate.in_range(0, num_buckets, closed='left', bucket_ids=bounds)
+    else:
+      _validate.non_negative(bucket_ids=bounds)
+
+
+def _bucket_pad(example: Any, padding_example: Any, default_pad: Any) -> Any:
+  """Returns zero-padding template for ``example`` or validates it."""
+  if padding_example is None:
+    return jax.tree.map(np.zeros_like, example)
+  record = jax.tree.map(lambda x: np.expand_dims(x, 0), example)
+  _validate.batched(record, padding_example)
+  return default_pad
+
+
+def _resolve_bucket_ids(
+    indices: np.ndarray,
+    get_bucket: Callable[[int], int],
+    num_buckets: int | None,
+) -> np.ndarray:
+  """Computes and validates bucket IDs for ``indices`` across hosts."""
+  if not indices.size:
+    return np.empty(0, dtype=np.int32)
+  n_hosts, pid = jax.process_count(), jax.process_index()
+  chunk = math.ceil(len(indices) / n_hosts)
+  my_indices = indices[pid * chunk : (pid + 1) * chunk].tolist()
+  buckets = np.asarray(list(_BUCKET_POOL.map(get_bucket, my_indices)))
+  if n_hosts > 1:
+    # process_allgather recompiles per buffer length, so pad it to a power of 2.
+    buf = np.full(1 << (chunk - 1).bit_length(), -1, dtype=np.int32)
+    buf[: len(buckets)] = buckets
+    gathered = multihost_utils.process_allgather(buf)
+    buckets = gathered[:, :chunk].reshape(-1)[: len(indices)]
+  _validate_bucket_ids(buckets, num_buckets)
+  return buckets
+
+
 def _iter_bucketed_minibatches(
     indices: np.ndarray,
-    bucket_ids: np.ndarray,
+    batch_bucket_ids: np.ndarray,
     minibatch_size: int | Sequence[int],
     microbatch_size: int | None,
+    default_bucket: int,
 ) -> Iterator[tuple[int, np.ndarray]]:
   """Yields (bucket_id, minibatch_indices) pairs grouped by bucket."""
-  step_bucket_ids = bucket_ids[indices]
   is_seq = isinstance(minibatch_size, Sequence)
-  # No sampled examples: yield one all-padding minibatch in the lowest bucket.
-  for b in np.unique(step_bucket_ids).tolist() or [int(bucket_ids.min())]:
+  # No sampled examples: yield one all-padding minibatch in default_bucket.
+  for b in np.unique(batch_bucket_ids).tolist() or [default_bucket]:
     minibatches = batch_selection.split_and_pad_global_batch(
-        indices[step_bucket_ids == b],
+        indices[batch_bucket_ids == b],
         minibatch_size[b] if is_seq else minibatch_size,
         microbatch_size,
     )
@@ -104,7 +156,7 @@ class DPTrainer:
     # Scan data lengths to get bucket_ids, and pad each record to its bucket.
     bucket_ids = np.searchsorted(buckets, lengths)
     dataset = raw_dataset.map(lambda x: pad_to_bucket(x, buckets))
-    trainer.fit(dataset, state, bucket_ids=bucket_ids)
+    trainer.fit(dataset, state, bucket_ids=bucket_ids)  # or bucket_fn=...
 
   Attributes:
     config: DP mechanism configuration.
@@ -116,6 +168,9 @@ class DPTrainer:
       size per bucket).
     padding_example: Optional zero-padding template (leave ``None`` for
       variable-shape buckets).
+    bucket_examples: Optional per-bucket padding templates (one single-example
+      PyTree or ``jax.ShapeDtypeStruct`` per bucket). Mutually exclusive with
+      ``padding_example``.
   """
 
   config: execution_plan.ExecutionPlanConfig
@@ -129,16 +184,24 @@ class DPTrainer:
   )
   minibatch_size: int | Sequence[int]
   padding_example: Any = None
+  bucket_examples: Sequence[Any] | None = None
 
   def __post_init__(self):
-    sizes = (
-        self.minibatch_size
-        if isinstance(self.minibatch_size, Sequence)
-        else (self.minibatch_size,)
-    )
+    is_seq = isinstance(self.minibatch_size, Sequence)
+    sizes = self.minibatch_size if is_seq else (self.minibatch_size,)
     _validate.ndim(1, minibatch_size=sizes)
     _validate.non_empty(minibatch_size=sizes)
     _validate.positive(minibatch_size=sizes)
+    if (examples := self.bucket_examples) is not None:
+      if self.padding_example is not None:
+        raise ValueError(
+            'Specify at most one of padding_example or bucket_examples.'
+        )
+      if not isinstance(examples, Sequence):
+        raise ValueError('bucket_examples must be a sequence of examples.')
+      _validate.non_empty(bucket_examples=examples)
+      if is_seq:
+        _validate.equal(len(sizes), num_bucket_examples=len(examples))
     if (mb := self.performance_flags.microbatch_size) is not None:
       for size in sizes:
         _validate.divisible(minibatch_size=size, microbatch_size=mb)
@@ -241,6 +304,7 @@ class DPTrainer:
       *,
       callback: training.CallbackFn | None = None,
       bucket_ids: np.typing.ArrayLike | None = None,
+      bucket_fn: Callable[[Any], int] | None = None,
   ) -> training.TrainingState:
     """Runs the end-to-end DP training loop from ``state.step``.
 
@@ -265,66 +329,50 @@ class DPTrainer:
         shape, and dtype. If given, ``minibatch_size`` can be a sequence (one
         size per bucket) or an ``int`` (same for all buckets); if omitted, all
         examples share one bucket.
+      bucket_fn: Optional deterministic function mapping a single-example PyTree
+        to its bucket ID, called lazily on each step's sampled examples.
+        Mutually exclusive with ``bucket_ids``.
 
     Returns:
       Final ``TrainingState``.
     """
     _validate.jitted(False)
-    num_examples, default_pad = _data_loading.prepare_dataset(
-        dataset, self.padding_example
-    )
-    public_num_examples = getattr(self.config, 'num_examples', None)
-    if public_num_examples is not None:
-      _validate.equal(public_num_examples, num_examples=num_examples)
-
-    has_buckets = bucket_ids is not None
-    if not has_buckets:
-      if isinstance(self.minibatch_size, Sequence):
-        raise ValueError('Sequence minibatch_size requires bucket_ids.')
-      # Without bucket_ids, all examples share bucket 0 (a zero-memory view).
-      bucket_ids = np.broadcast_to(0, num_examples)
-      unique_ids = first_idx = np.zeros(1, dtype=int)
-    else:
-      bucket_ids = np.asarray(bucket_ids)
-      if not np.issubdtype(bucket_ids.dtype, np.integer):
-        raise ValueError(
-            f'Expected integer bucket_ids, got dtype {bucket_ids.dtype}.'
-        )
-      _validate.equal((num_examples,), bucket_ids_shape=bucket_ids.shape)
-      _validate.equal_across_hosts(bucket_ids=bucket_ids)
-      unique_ids, first_idx = np.unique(bucket_ids, return_index=True)
-
-    if isinstance(self.minibatch_size, Sequence):
-      _validate.in_range(
-          0, len(self.minibatch_size), closed='left', bucket_ids=unique_ids
+    if bucket_ids is not None and bucket_fn is not None:
+      raise ValueError('Specify at most one of bucket_ids or bucket_fn.')
+    if (
+        self._num_buckets is not None
+        and bucket_ids is None
+        and bucket_fn is None
+    ):
+      raise ValueError(
+          'Per-bucket minibatch_size or bucket_examples requires bucket_ids'
+          ' or bucket_fn.'
       )
-      sizes = self.minibatch_size
+
+    is_map = _data_loading.is_map_dataset(dataset)
+    if self.bucket_examples is not None and is_map:
+      padding_example = self.bucket_examples[0]
     else:
-      _validate.non_negative(bucket_ids=unique_ids)
-      sizes = (self.minibatch_size,)
+      padding_example = self.padding_example
+    num_examples, default_pad = _data_loading.prepare_dataset(
+        dataset, padding_example
+    )
+    if (n := getattr(self.config, 'num_examples', None)) is not None:
+      _validate.equal(n, num_examples=num_examples)
 
-    # MapDataset records may differ in shape across buckets: infer one zero
-    # template per bucket, or verify explicit padding_example matches each one.
-    pads = {}
-    if has_buckets and _data_loading.is_map_dataset(dataset):
-      for b, i in zip(unique_ids.tolist(), first_idx.tolist()):
-        if self.padding_example is None:
-          pads[b] = jax.tree.map(np.zeros_like, dataset[i])
-        else:
-          record = jax.tree.map(lambda x: np.expand_dims(x, 0), dataset[i])
-          _validate.batched(record, self.padding_example)
-
+    bucket_ids, pads, default_bucket = self._init_buckets(
+        dataset, num_examples, default_pad, bucket_ids, bucket_fn
+    )
+    sharding = self._batch_sharding()
     rng = _random.default_rng(int(state.batch_seed.item()))
     init_accum = _make_accum_initializer(
         state.params, self.performance_flags.dtype
     )
-    axis_name = self.performance_flags.batch_axis_name
-    sharding = _compilation.batch_sharding(axis_name)
-    if sharding is not None and axis_name is not None:
-      axes = (axis_name,) if isinstance(axis_name, str) else axis_name
-      num_shards = math.prod(sharding.mesh.shape[a] for a in axes)
-      for size in sizes:
-        _validate.divisible(minibatch_size=size, num_batch_shards=num_shards)
+    get_item = (
+        dataset.__getitem__
+        if is_map
+        else lambda i: jax.tree.map(lambda x: x[i], dataset)
+    )
 
     with _compilation.hoist_closed_over_constants():
       # Fast-forward to state.step on resume without loading skipped batches.
@@ -337,19 +385,34 @@ class DPTrainer:
           None,
       )
       for indices in index_iter:
+        if bucket_fn is None:
+          assert bucket_ids is not None
+          batch_bucket_ids = bucket_ids[indices]
+        else:
+          batch_bucket_ids = _resolve_bucket_ids(
+              indices, lambda i: bucket_fn(get_item(i)), self._num_buckets
+          )
+
         # Allocate a fresh sharded zero buffer per step so Auto and Explicit
         # meshes both keep param shardings without complicating update_step.
         accum = init_accum(state.params)
         minibatch_aux_list: list[training.PerExampleAux] = []
         minibatches = _iter_bucketed_minibatches(
             indices,
-            bucket_ids,
+            batch_bucket_ids,
             self.minibatch_size,
             microbatch_size=self.performance_flags.microbatch_size,
+            default_bucket=default_bucket,
         )
         for minibatch_idx, (bucket, minibatch_indices) in enumerate(
             minibatches
         ):
+          if bucket_fn is not None and is_map and bucket not in pads:
+            pads[bucket] = _bucket_pad(
+                dataset[int(minibatch_indices[0])],
+                self.padding_example,
+                default_pad,
+            )
           minibatch, is_pad = _data_loading.load_batch(
               dataset,
               minibatch_indices,
@@ -376,3 +439,58 @@ class DPTrainer:
           callback(step, state, aux)
 
     return state
+
+  @property
+  def _num_buckets(self) -> int | None:
+    """Returns the known bucket count, or None if unbounded."""
+    if self.bucket_examples is not None:
+      return len(self.bucket_examples)
+    if isinstance(self.minibatch_size, Sequence):
+      return len(self.minibatch_size)
+    return None
+
+  def _batch_sharding(self) -> jax.sharding.NamedSharding | None:
+    """Returns batch sharding and validates minibatch_size divisibility."""
+    axis_name = self.performance_flags.batch_axis_name
+    sharding = _compilation.batch_sharding(axis_name)
+    if sharding is not None and axis_name is not None:
+      axes = (axis_name,) if isinstance(axis_name, str) else axis_name
+      num_shards = math.prod(sharding.mesh.shape[a] for a in axes)
+      for size in np.atleast_1d(self.minibatch_size):
+        _validate.divisible(minibatch_size=size, num_batch_shards=num_shards)
+    return sharding
+
+  def _init_buckets(
+      self,
+      dataset: training.Dataset,
+      num_examples: int,
+      default_pad: Any,
+      bucket_ids: np.typing.ArrayLike | None,
+      bucket_fn: Callable[[Any], int] | None,
+  ) -> tuple[np.ndarray | None, dict[int, Any], int]:
+    """Validates bucket args and returns (bucket_ids, pads, default_bucket)."""
+    is_map = _data_loading.is_map_dataset(dataset)
+    pads: dict[int, Any] = dict(enumerate(self.bucket_examples or ()))
+    if bucket_ids is not None:
+      bucket_ids = np.asarray(bucket_ids)
+      _validate.equal((num_examples,), bucket_ids_shape=bucket_ids.shape)
+      _validate_bucket_ids(bucket_ids, self._num_buckets)
+      _validate.equal_across_hosts(bucket_ids=bucket_ids)
+      unique_ids, first_idx = np.unique(bucket_ids, return_index=True)
+      if is_map and not pads:
+        pads = {
+            b: _bucket_pad(dataset[i], self.padding_example, default_pad)
+            for b, i in zip(unique_ids.tolist(), first_idx.tolist())
+        }
+      return bucket_ids, pads, int(unique_ids[0])
+    if bucket_fn is not None:
+      ex0 = dataset[0] if is_map else jax.tree.map(lambda x: x[0], dataset)
+      b0 = np.asarray([bucket_fn(ex0)])
+      _validate_bucket_ids(b0, self._num_buckets)
+      default_bucket = int(b0[0])
+      if is_map and default_bucket not in pads:
+        pads[default_bucket] = _bucket_pad(
+            ex0, self.padding_example, default_pad
+        )
+      return None, pads, default_bucket
+    return np.broadcast_to(0, num_examples), pads, 0

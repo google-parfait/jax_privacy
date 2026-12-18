@@ -14,13 +14,16 @@
 
 import contextlib
 import dataclasses
+import math
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 import grain.python as grain
 import jax
+from jax.experimental import multihost_utils
 import jax.numpy as jnp
+from jax_privacy import _validate
 from jax_privacy import batch_selection
 from jax_privacy import execution_plan
 from jax_privacy import noise_addition
@@ -516,6 +519,13 @@ def _masked_stochastic_loss(params, batch, prng):
 
 
 _BUCKET_LENGTHS = (2, 5)
+_BUCKET_SPECS = tuple(
+    {
+        'tokens': jax.ShapeDtypeStruct((length,), np.float32),
+        'mask': jax.ShapeDtypeStruct((length,), np.float32),
+    }
+    for length in _BUCKET_LENGTHS
+)
 # Interleaved and starting with bucket 1 so first_idx[0] > 0.
 _BUCKET_IDS = np.array([1, 0, 1, 0, 1, 0, 1, 0, 0, 0], dtype=np.int32)
 
@@ -948,9 +958,37 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
           {'minibatch_size': (4, 3), 'microbatch_size': 2},
           'divisible',
       ),
+      (
+          'both_pad_and_bucket_examples',
+          {
+              'padding_example': _BUCKET_SPECS[0],
+              'bucket_examples': _BUCKET_SPECS,
+          },
+          'at most',
+      ),
+      (
+          'bucket_examples_not_seq',
+          {'bucket_examples': _BUCKET_SPECS[0]},
+          'sequence',
+      ),
+      (
+          'bucket_examples_empty',
+          {'bucket_examples': ()},
+          'non-empty',
+      ),
+      (
+          'bucket_examples_len_mismatch',
+          {'minibatch_size': (4, 2), 'bucket_examples': _BUCKET_SPECS[:1]},
+          'num_bucket_examples',
+      ),
   )
   def test_bucketed_config_validation_raises(self, overrides, error_regex):
-    cfg = {'minibatch_size': 2, 'microbatch_size': None} | overrides
+    cfg = {
+        'minibatch_size': 2,
+        'microbatch_size': None,
+        'padding_example': None,
+        'bucket_examples': None,
+    } | overrides
     flags = execution_plan.PerformanceFlags(
         microbatch_size=cfg['microbatch_size']
     )
@@ -961,12 +999,22 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
           loss_fn=_masked_seq_loss,
           optimizer=optax.sgd(0.01),
           minibatch_size=cfg['minibatch_size'],
+          padding_example=cfg['padding_example'],
+          bucket_examples=cfg['bucket_examples'],
       )
 
   @parameterized.named_parameters(
       ('seq_mb_no_ids', (4, 2), None, 'requires bucket_ids'),
+      dict(
+          testcase_name='bucket_examples_no_ids',
+          minibatch_size=2,
+          bucket_ids=None,
+          error_regex='bucket_examples requires bucket_ids',
+          bucket_examples=_BUCKET_SPECS,
+      ),
       ('float_ids', 2, np.zeros(10, dtype=np.float32), 'integer'),
       ('bool_ids', 2, np.zeros(10, dtype=bool), 'integer'),
+      ('object_ids', 2, np.array([None] + [0] * 9, dtype=object), 'integer'),
       ('2d_ids', 2, np.zeros((10, 1), dtype=np.int32), 'bucket_ids_shape'),
       ('wrong_len_ids', 2, np.zeros(5, dtype=np.int32), 'bucket_ids_shape'),
       ('negative_ids', 2, np.array([-1] + [0] * 9), '>= 0'),
@@ -982,6 +1030,42 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
           },
       ),
       ('sharded_indivisible_mb', (4, 3), _BUCKET_IDS, 'divisible', None, 2),
+      ('both_ids_and_fn', (4, 2), _BUCKET_IDS, 'at most', None, 1, lambda _: 0),
+      ('fn_float', 2, None, 'integer', None, 1, lambda _: 0.5),
+      dict(
+          testcase_name='fn_object',
+          minibatch_size=2,
+          bucket_ids=None,
+          error_regex='integer',
+          bucket_fn=lambda ex: None if len(ex['tokens']) == 2 else 0,
+          sampling_prob=1.0,
+      ),
+      ('fn_non_scalar', 2, None, 'ndim=1', None, 1, lambda _: [0]),
+      # Record 0 is valid; shorter records fail later, when a step samples them.
+      (
+          'fn_negative',
+          2,
+          None,
+          '>= 0',
+          None,
+          1,
+          lambda ex: len(ex['tokens']) - 3,
+          1.0,
+      ),
+      ('fn_oob', (4, 2), None, r'in \[0, 2\)', None, 1, lambda _: 2),
+      (
+          'fn_pad_mismatch',
+          (4, 2),
+          None,
+          'dataset_shape_dtype',
+          {
+              'tokens': jax.ShapeDtypeStruct((5,), np.float32),
+              'mask': jax.ShapeDtypeStruct((5,), np.float32),
+          },
+          1,
+          lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens'])),
+          1.0,
+      ),
   )
   def test_bucketed_fit_validation_raises(
       self,
@@ -990,12 +1074,17 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
       error_regex,
       padding_example=None,
       num_replicas=1,
+      bucket_fn=None,
+      sampling_prob=0.0,
+      bucket_examples=None,
   ):
     dataset, _, _ = _make_bucketed_dataset('grain_var')
     # sampling_prob=0 ensures failures happen upfront before any bucket runs.
     plan = dataclasses.replace(
         _bucket_config(iterations=1).make(),
-        batch_selection_strategy=batch_selection.CyclicPoissonSampling(0.0, 1),
+        batch_selection_strategy=batch_selection.CyclicPoissonSampling(
+            sampling_prob, 1
+        ),
     )
     if num_replicas > 1:
       mesh = jax.sharding.Mesh(np.array(jax.devices()[:num_replicas]), ('r',))
@@ -1013,10 +1102,293 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
           optimizer=optax.sgd(0.01),
           minibatch_size=minibatch_size,
           padding_example=padding_example,
+          bucket_examples=bucket_examples,
       )
       state = trainer.init(jnp.array([1.0]), rng=0)
       with self.assertRaisesRegex(ValueError, error_regex):
-        trainer.fit(dataset, state, bucket_ids=bucket_ids)
+        trainer.fit(dataset, state, bucket_ids=bucket_ids, bucket_fn=bucket_fn)
+
+  def test_object_bucket_ids_fail_before_multihost_hash(self):
+    dataset, _, _ = _make_bucketed_dataset('grain_var')
+    trainer = exp_training.DPTrainer(
+        config=_bucket_config(iterations=1),
+        loss_fn=_masked_seq_loss,
+        optimizer=optax.sgd(0.01),
+        minibatch_size=2,
+    )
+    state = trainer.init(jnp.array([1.0]), rng=0)
+    with mock.patch.object(
+        _validate,
+        'equal_across_hosts',
+        side_effect=[None, AssertionError('equal_across_hosts called')],
+    ):
+      with self.assertRaisesRegex(ValueError, 'integer'):
+        trainer.fit(
+            dataset,
+            state,
+            bucket_ids=np.array([None] + [0] * 9, dtype=object),
+        )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='grain_var', dataset_kind='grain_var'),
+      dict(testcase_name='pytree', dataset_kind='pytree'),
+      dict(
+          testcase_name='scalar_mb_absent_buckets',
+          dataset_kind='grain_var',
+          minibatch_size=2,
+          bucket_id_map=(1, 3),
+      ),
+      dict(
+          testcase_name='dp_sharded_grain_var',
+          dataset_kind='grain_var',
+          num_replicas=2,
+      ),
+      dict(
+          testcase_name='with_bucket_examples',
+          dataset_kind='grain_var',
+          bucket_examples=_BUCKET_SPECS,
+      ),
+  )
+  def test_bucket_fn_matches_bucket_ids(
+      self,
+      dataset_kind,
+      minibatch_size=(4, 2),
+      bucket_id_map=None,
+      num_replicas=1,
+      bucket_examples=None,
+  ):
+    dataset, _, bucket_ids = _make_bucketed_dataset(dataset_kind)
+    base_fn = (
+        (lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens'])))
+        if dataset_kind == 'grain_var'
+        else (lambda ex: int(np.sum(ex['mask']) > 2))
+    )
+    if bucket_id_map is not None:
+      bucket_ids = np.asarray(bucket_id_map, dtype=np.int32)[bucket_ids]
+      bucket_fn = lambda ex: bucket_id_map[base_fn(ex)]
+    else:
+      bucket_fn = base_fn
+    if num_replicas > 1:
+      mesh = jax.sharding.Mesh(np.array(jax.devices()[:num_replicas]), ('r',))
+      ctx = jax.set_mesh(mesh)
+    else:
+      ctx = contextlib.nullcontext()
+    flags = execution_plan.PerformanceFlags(
+        batch_axis_name='r' if num_replicas > 1 else None, microbatch_size=2
+    )
+    with ctx:
+      trainer = exp_training.DPTrainer(
+          config=_bucket_config(iterations=3, expected_participations=2),
+          performance_flags=flags,
+          loss_fn=_masked_stochastic_loss,
+          optimizer=optax.sgd(0.05),
+          minibatch_size=minibatch_size,
+          bucket_examples=bucket_examples,
+      )
+      params = jnp.array([2.0], dtype=jnp.float32)
+      expected = trainer.fit(
+          dataset, trainer.init(params, rng=7), bucket_ids=bucket_ids
+      )
+      actual = trainer.fit(
+          dataset, trainer.init(params, rng=7), bucket_fn=bucket_fn
+      )
+    np.testing.assert_allclose(actual.params, expected.params, rtol=1e-5)
+
+  def test_bucket_examples_set_templates_and_bound_bucket_ids(self):
+    dataset, _, bucket_ids = _make_bucketed_dataset('grain_var')
+    trainer = exp_training.DPTrainer(
+        config=_bucket_config(iterations=1),
+        loss_fn=_masked_seq_loss,
+        optimizer=optax.sgd(0.01),
+        minibatch_size=(4, 2),
+        # Bucket 1's length-5 records cannot stack with a length-2 template.
+        bucket_examples=_BUCKET_SPECS[:1] * 2,
+    )
+    for kwargs in (
+        {'bucket_ids': bucket_ids},
+        {'bucket_fn': lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens']))},
+    ):
+      with self.assertRaisesRegex(ValueError, 'same shape'):
+        trainer.fit(dataset, trainer.init(jnp.array([1.0]), rng=0), **kwargs)
+
+    # With an int minibatch_size, len(bucket_examples) bounds the bucket IDs.
+    trainer = dataclasses.replace(trainer, minibatch_size=2)
+    with self.assertRaisesRegex(ValueError, r'in \[0, 2\)'):
+      trainer.fit(
+          dataset,
+          trainer.init(jnp.array([1.0]), rng=0),
+          bucket_ids=np.full(10, 2),
+      )
+
+    # bucket_examples also works with a PyTree dataset (takes the else branch).
+    pytree_ds, _, pytree_ids = _make_bucketed_dataset('pytree')
+    pytree_trainer = exp_training.DPTrainer(
+        config=_bucket_config(iterations=1),
+        loss_fn=_masked_seq_loss,
+        optimizer=optax.sgd(0.01),
+        minibatch_size=(4, 2),
+        bucket_examples=_BUCKET_SPECS,
+    )
+    st = pytree_trainer.fit(
+        pytree_ds,
+        pytree_trainer.init(jnp.array([1.0]), rng=0),
+        bucket_ids=pytree_ids,
+    )
+    self.assertEqual(int(st.step), 1)
+
+  def test_bucket_examples_entries_can_be_tuple_examples(self):
+    # The outer sequence indexes buckets, so a tuple entry is one example.
+    spec = (
+        jax.ShapeDtypeStruct((2,), np.float32),
+        jax.ShapeDtypeStruct((), np.float32),
+    )
+    dataset = grain.MapDataset.source(
+        [(np.ones(2, np.float32), np.float32(1.0))] * 2
+    )
+    trainer = exp_training.DPTrainer(
+        config=_bucket_config(iterations=1),
+        loss_fn=lambda p, xy, _: (
+            jnp.mean((p - xy[0]) ** 2) + jnp.mean(xy[1]),
+            {},
+        ),
+        optimizer=optax.sgd(0.01),
+        minibatch_size=2,
+        bucket_examples=[spec],
+    )
+    state = trainer.fit(
+        dataset, trainer.init(jnp.array([1.0]), rng=0), bucket_fn=lambda _: 0
+    )
+    self.assertEqual(int(state.step), 1)
+
+  def test_bucket_fn_skips_unsampled_and_handles_empty_steps(self):
+    records, _ = _make_bucketed_records()
+    read_counts = [0] * len(records)
+    fn_calls = [0] * len(records)
+
+    def _load(idx):
+      read_counts[idx] += 1
+      return {**records[idx], 'idx': np.int32(idx)}
+
+    def _bucket_fn(ex):
+      fn_calls[int(ex['idx'])] += 1
+      return _BUCKET_LENGTHS.index(len(ex['tokens']))
+
+    strategy = mock.create_autospec(
+        batch_selection.BatchSelectionStrategy, instance=True
+    )
+    # Step 0 is empty; step 1 reads [1, 2, 3]; step 2 reads [2, 3].
+    strategy.batch_iterator.side_effect = lambda unused_n, rng=None: iter([
+        np.empty(0, dtype=np.int32),
+        np.array([1, 2, 3]),
+        np.array([2, 3]),
+    ])
+    plan = dataclasses.replace(
+        _bucket_config(iterations=3).make(), batch_selection_strategy=strategy
+    )
+    trainer = exp_training.DPTrainer(
+        config=_FixedPlanConfig(plan),
+        loss_fn=_masked_seq_loss,
+        optimizer=optax.sgd(0.01),
+        minibatch_size=(4, 2),
+    )
+    aux_seen = []
+    trainer.fit(
+        grain.MapDataset.source(range(len(records))).map(_load),
+        trainer.init(jnp.array([1.0]), rng=0),
+        callback=lambda unused_s, unused_st, aux: aux_seen.append(aux),
+        bucket_fn=_bucket_fn,
+    )
+    # bucket_fn runs only on sampled indices; unsampled rows are never read.
+    self.assertEqual(fn_calls[1:], [1, 2, 2] + [0] * 6)
+    self.assertEqual(read_counts[4:], [0] * 6)
+    # Empty step 0 uses record 0's bucket (bucket 1, mb=2).
+    self.assertEqual(aux_seen[0].values.shape, (2,))
+    self.assertTrue(bool(jnp.all(jnp.isnan(aux_seen[0].values))))
+
+  @parameterized.parameters((4, [0, 1, 2]), (2, [0, 1, 2, 3, 4]))
+  def test_bucket_fn_multihost_sharding_and_allgather(self, n_hosts, indices):
+    records, _ = _make_bucketed_records()
+    bucket_fn = lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens']))
+    idx_arr = np.asarray(indices, dtype=np.int32)
+    chunk = math.ceil(len(idx_arr) / n_hosts)
+    buf_len = 1 << (chunk - 1).bit_length()
+    rows = np.full((n_hosts, buf_len), -1, dtype=np.int32)
+    for pid in range(n_hosts):
+      sl = _BUCKET_IDS[idx_arr[pid * chunk : (pid + 1) * chunk]]
+      rows[pid, : len(sl)] = sl
+
+    def _run_host(pid):
+      reads = []
+
+      def fake_allgather(buf):
+        np.testing.assert_array_equal(buf, rows[pid])
+        return rows
+
+      with (
+          mock.patch.object(jax, 'process_count', return_value=n_hosts),
+          mock.patch.object(jax, 'process_index', return_value=pid),
+          mock.patch.object(
+              multihost_utils, 'process_allgather', side_effect=fake_allgather
+          ),
+      ):
+        batch_ids = exp_training._resolve_bucket_ids(
+            idx_arr,
+            lambda i: (reads.append(i), bucket_fn(records[i]))[1],
+            2,
+        )
+      expected_slice = idx_arr[pid * chunk : (pid + 1) * chunk].tolist()
+      self.assertCountEqual(reads, expected_slice)
+      np.testing.assert_array_equal(batch_ids, _BUCKET_IDS[idx_arr])
+
+    for pid in range(n_hosts):
+      _run_host(pid)
+
+    with self.assertRaisesRegex(ValueError, 'ndim=1'):
+      exp_training._resolve_bucket_ids(
+          np.array([0, 1], dtype=np.int32), lambda _: [0], 2
+      )
+
+  def test_bucket_fn_multihost_fit_end_to_end(self):
+    dataset, _, bucket_ids = _make_bucketed_dataset('grain_var')
+    params = jnp.array([2.0], dtype=jnp.float32)
+    cfg = _bucket_config(iterations=3)
+    trainer = exp_training.DPTrainer(
+        config=cfg,
+        loss_fn=_masked_seq_loss,
+        optimizer=optax.sgd(0.05),
+        minibatch_size=(4, 2),
+    )
+    expected = trainer.fit(
+        dataset, trainer.init(params, rng=11), bucket_ids=bucket_ids
+    )
+    seed = int(trainer.init(params, rng=11).batch_seed.item())
+    step_iter = iter(
+        cfg.make(rng=0).batch_selection_strategy.batch_iterator(
+            len(dataset), rng=np.random.default_rng(seed)
+        )
+    )
+
+    def fake_allgather(buf):
+      step_idx = next(step_iter)
+      chunk = math.ceil(len(step_idx) / 2)
+      row0 = np.full_like(buf, -1)
+      row0[:chunk] = _BUCKET_IDS[step_idx[:chunk]]
+      return np.stack([row0, buf])
+
+    with (
+        mock.patch.object(_validate, 'equal_across_hosts'),
+        mock.patch.object(jax, 'process_count', return_value=2),
+        mock.patch.object(jax, 'process_index', return_value=1),
+        mock.patch.object(
+            multihost_utils, 'process_allgather', side_effect=fake_allgather
+        ),
+    ):
+      actual = trainer.fit(
+          dataset,
+          trainer.init(params, rng=11),
+          bucket_fn=lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens'])),
+      )
+    np.testing.assert_allclose(actual.params, expected.params, rtol=1e-5)
 
 
 if __name__ == '__main__':
