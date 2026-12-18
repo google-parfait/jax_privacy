@@ -156,8 +156,8 @@ class StreamingMatrixTest(parameterized.TestCase):
 
   def test_composition_promotes_intermediate_dtype(self):
     x = jnp.array([1, 2, 3], dtype=jnp.int32)
-    diagonal = streaming_matrix.diagonal(jnp.array([0.5, 2.0, 4.0], jnp.float32))
-    result = (streaming_matrix.prefix_sum() @ diagonal) @ x
+    scale = streaming_matrix.diagonal(jnp.array([0.5, 2.0, 4.0], jnp.float32))
+    result = (streaming_matrix.prefix_sum() @ scale) @ x
     self.assertEqual(result.dtype, jnp.float32)
     assert_allclose(result, [0.5, 4.5, 16.5])
 
