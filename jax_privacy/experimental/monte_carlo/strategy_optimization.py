@@ -14,6 +14,7 @@
 
 """Monte Carlo Toeplitz strategy optimization for amplified DP-BandMF."""
 
+from collections.abc import Sequence
 import dataclasses
 import functools
 import math
@@ -27,11 +28,13 @@ import scipy.optimize
 from ... import _random
 from ... import _validate
 from ... import batch_selection
+from ... import execution_plan
 from ...matrix_factorization import toeplitz
 from . import delta_calculation
 from . import jax_privacy_loss_samples
 
 __all__ = [
+    'optimize_bandmf_config',
     'optimize_shifted_harmonic',
 ]
 
@@ -66,6 +69,19 @@ def _shifted_harmonic(num_bands: int, shift: float) -> jax.Array:
   """Returns unit-norm Toeplitz coefficients proportional to 1/(i+1) + shift."""
   coefs = 1.0 / (jnp.arange(num_bands) + 1.0) + shift
   return coefs / jnp.linalg.norm(coefs)
+
+
+def _default_candidate_bands(
+    iterations: int, max_bands: int, cyclic: bool
+) -> list[int]:
+  """Returns geometrically spaced feasible bandwidths in [1, max_bands]."""
+  if not cyclic:
+    return [1 << i for i in range(max_bands.bit_length())]
+  bands = [1]
+  for d in range(2, max_bands + 1):
+    if iterations % d == 0 and d >= 2 * bands[-1]:
+      bands.append(d)
+  return bands
 
 
 def optimize_shifted_harmonic(
@@ -176,3 +192,93 @@ def optimize_shifted_harmonic(
       options={'xatol': 5e-3, 'maxiter': 12},
   )
   return _shifted_harmonic(num_bands, float(opt.x)), float(opt.fun)
+
+
+def optimize_bandmf_config(
+    iterations: int,
+    expected_participations: float,
+    *,
+    epsilon: float,
+    delta: float,
+    sampling_strategy: execution_plan.SamplingStrategy = (
+        execution_plan.SamplingStrategy.MIN_SEP_RANDOM_ALLOCATION
+    ),
+    candidate_bands: Sequence[int] | None = None,
+    num_samples: int | None = None,
+    max_memory_gb: float = 1.0,
+    rng: np.random.Generator | int | None = None,
+    **kwargs,
+) -> execution_plan.BandMFConfig:
+  r"""Constructs an uncalibrated ``BandMFConfig`` with optimized ``(b, r)``.
+
+  Heuristic sweep over feasible bandwidths ``b`` in ``candidate_bands`` via
+  :func:`~.strategy_optimization.optimize_shifted_harmonic`
+  (`McKenna and Ganesh (2026) <https://arxiv.org/abs/2610.12712>`__) returning
+  an uncalibrated :class:`~jax_privacy.execution_plan.BandMFConfig`
+  (``noise_multiplier=None``) with the lowest estimated prefix-sum RMSE.
+
+  Examples:
+    >>> cfg = optimize_bandmf_config(
+    ...     16, 2, epsilon=4.0, delta=1e-2, num_samples=256, rng=0
+    ... )
+    >>> cfg.num_bands >= 1 and cfg.noise_multiplier is None
+    True
+
+  Args:
+    iterations: Total number of training iterations.
+    expected_participations: Expected number of participations per example.
+    epsilon: Target privacy parameter :math:`\varepsilon \ge 0`.
+    delta: Target privacy parameter :math:`\delta \in (0, 1)`.
+    sampling_strategy: Batch selection strategy enum for ``BandMFConfig``. Only
+      ``MIN_SEP_RANDOM_ALLOCATION`` and ``CYCLIC_RANDOM_ALLOCATION`` are
+      supported.
+    candidate_bands: Candidate bandwidths ``b``; defaults to geometric grid.
+    num_samples: Samples per step; defaults to ``min(100_000, ceil(1/delta))``.
+    max_memory_gb: Approximate per-device memory budget in GB for microbatching.
+    rng: Optional random seed or ``numpy.random.Generator``.
+    **kwargs: Extra keyword arguments forwarded to ``BandMFConfig``.
+
+  Returns:
+    An uncalibrated :class:`~jax_privacy.execution_plan.BandMFConfig`.
+  """
+  _validate.positive(expected_participations=expected_participations)
+  if candidate_bands is None:
+    raw_max = iterations // math.ceil(expected_participations)
+    cyclic = (
+        sampling_strategy
+        == execution_plan.SamplingStrategy.CYCLIC_RANDOM_ALLOCATION
+    )
+    candidate_bands = _default_candidate_bands(
+        iterations, max(1, raw_max), cyclic
+    )
+  _validate.non_empty(candidate_bands=candidate_bands)
+
+  configs = [
+      execution_plan.BandMFConfig(
+          iterations=iterations,
+          expected_participations=expected_participations,
+          strategy=np.ones(b),
+          sampling_strategy=sampling_strategy,
+          **kwargs,
+      )
+      for b in candidate_bands
+  ]
+  _validate.is_none(noise_multiplier=configs[0].noise_multiplier)
+  _validate.equal(False, column_normalize=configs[0].column_normalize)
+  for cfg in configs:
+    _get_num_bands(cfg.batch_selection_strategy)
+
+  opt_fn = functools.partial(
+      optimize_shifted_harmonic,
+      epsilon=epsilon,
+      delta=delta,
+      num_samples=num_samples,
+      max_memory_gb=max_memory_gb,
+  )
+  rngs = _random.default_rng(rng).spawn(len(configs))
+  results = [
+      opt_fn(cfg.batch_selection_strategy, rng=sub_rng)
+      for cfg, sub_rng in zip(configs, rngs)
+  ]
+  best_c_col, _ = min(results, key=lambda pair: pair[1])
+  return dataclasses.replace(configs[0], strategy=best_c_col)
