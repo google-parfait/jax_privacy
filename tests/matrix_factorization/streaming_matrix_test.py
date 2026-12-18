@@ -154,6 +154,13 @@ class StreamingMatrixTest(parameterized.TestCase):
     z = jnp.arange(10)
     assert_allclose(A @ (A @ z), (A @ A) @ z)
 
+  def test_composition_promotes_intermediate_dtype(self):
+    x = jnp.array([1, 2, 3], dtype=jnp.int32)
+    diagonal = streaming_matrix.diagonal(jnp.array([0.5, 2.0, 4.0], jnp.float32))
+    result = (streaming_matrix.prefix_sum() @ diagonal) @ x
+    self.assertEqual(result.dtype, jnp.float32)
+    assert_allclose(result, [0.5, 4.5, 16.5])
+
   @parameterized.parameters(1, 10)
   def test_multiply_streaming_matrices_diagonal(self, n):
     d = jnp.linspace(1.0, 2.0, num=10)
