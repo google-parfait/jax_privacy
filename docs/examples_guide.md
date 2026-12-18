@@ -15,7 +15,7 @@ limitations under the License. -->
 # Examples Guide
 
 The
-[`examples/`](https://github.com/google-deepmind/jax_privacy/tree/main/examples)
+[`examples/`](https://github.com/google-parfait/jax_privacy/tree/main/examples)
 directory contains runnable scripts and notebooks that demonstrate how to use
 the JAX Privacy building blocks. The examples fall into two broad categories:
 
@@ -159,6 +159,33 @@ quality.
 These examples focus on a single building block and do not implement a full
 DP training loop.
 
+### `saliency_probe.py`
+
+Runs `jax_privacy.experimental.saliency.topk_vote_probe` on a tiny MLP
+with synthetic data. Prints the selected parameter leaves and noisy vote
+scores, constructs the full-batch probe's Gaussian event, and composes it with
+an illustrative Poisson-sampled DP-SGD training event using
+{func}`~jax_privacy.accounting.dpsgd_event`.
+
+Run from the repository root after installing the library:
+
+```bash
+python -m pip install -e .
+JAX_PLATFORMS=cpu python examples/saliency_probe.py
+```
+
+No model or dataset downloads are needed. Noise uses fresh private randomness,
+so scores and selected leaves can vary between runs. The fixed data seed and
+model initialization are public.
+
+**Accounting scope:** The probe uses the entire synthetic batch, with no
+sampling amplification. Under add/remove-one adjacency, the printed combined
+budget covers this probe followed by the stated DP-SGD plan on the same
+population: 20 steps, independent Poisson sampling with probability 0.125,
+and noise multiplier 2.0. Training is not executed; an actual fine-tune must
+match this plan and use independent noise. This illustrates API usage and
+accounting, not a comparison of fine-tuning quality.
+
 ### `data_loading.py`
 
 Demonstrates how to integrate
@@ -186,6 +213,7 @@ different configurations.
 ### `balls_in_bins_accounting.py`
 
 Uses Monte Carlo accounting to calibrate the noise multiplier for DP-SGD
-under the "balls-in-bins" batch selection strategy. Demonstrates sample
-generation, noise multiplier sweeping, and verification-based calibration
-from the {mod}`jax_privacy.experimental.monte_carlo` module.
+under the "balls-in-bins" batch selection strategy. Demonstrates importance
+sampled privacy loss generation, noise multiplier sweeping, and
+verification-based calibration from the
+{mod}`jax_privacy.experimental.monte_carlo` module.

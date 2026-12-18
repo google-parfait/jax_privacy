@@ -46,10 +46,8 @@ SupportedStrategies = (
 
 def _validate_c_col(c_col: np.ndarray) -> None:
   """Validates c_col for DP-BandMF."""
-  if c_col.ndim != 1:
-    raise ValueError('c_col must be a 1D array.')
-  if np.any(c_col < 0):
-    raise ValueError('c_col must be non-negative.')
+  _validate.ndim(1, c_col=c_col)
+  _validate.non_negative(c_col=c_col)
 
 
 def _banded_c_times_x(c_col: np.ndarray, x: np.ndarray) -> np.ndarray:
@@ -108,31 +106,134 @@ def _add_banded_c_times_sparse_x(
   np.add.at(mode, (rows[mask], cols[mask]), vals[mask])
 
 
+def _normal_llrs(
+    dot_products: np.ndarray,
+    squared_norms: np.ndarray,
+    sigma: float,
+    mode_scale: float = 1.0,
+) -> np.ndarray:
+  """Log of N(s * c, sigma^2 I)(y) / N(0, sigma^2 I)(y), given <c, y>, |c|^2."""
+  return (2 * mode_scale * dot_products - mode_scale**2 * squared_norms) / (
+      2 * sigma**2
+  )
+
+
+def _sliding_dot_products_and_squared_norms(
+    samples: np.ndarray, kernel: np.ndarray, num_shifts: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+  """Returns <k_i, y> for each sample y and |k_i|^2, for shifts i < num_shifts.
+
+  Here k_i is ``kernel`` shifted down by i rounds and cut off at the last round:
+  column i of the banded Toeplitz matrix C when ``kernel`` is ``c_col``, or the
+  i-th balls-in-bins mode when ``kernel`` is the first mode. The dot products
+  are a sliding window of the sample against the kernel, and the squared norms
+  are prefix sums of the squared kernel. Computing all dot products at once via
+  FFT costs O(m log m) per sample with m = ``kernel.size + num_shifts``, versus
+  O(kernel.size * num_shifts) directly.
+
+  Args:
+    samples: 2D array of shape ``(iterations, num_samples)``.
+    kernel: 1D array.
+    num_shifts: The number of shifts, defaulting to ``iterations``. Kernels
+      shifted past the last round are zero.
+
+  Returns:
+    A tuple of (i) the dot products, of shape ``(num_shifts, num_samples)``,
+    and (ii) the squared norms, of shape ``(num_shifts,)``.
+  """
+  iterations = samples.shape[0]
+  if num_shifts is None:
+    num_shifts = iterations
+  if kernel.size == 0:
+    return np.zeros((num_shifts, samples.shape[1])), np.zeros(num_shifts)
+  # Rows past the last window are irrelevant, and zero padding lets the window
+  # slide past the last round.
+  num_rows = kernel.size + num_shifts - 1
+  padded = np.pad(samples, ((0, max(num_rows - iterations, 0)), (0, 0)))
+  dot_products = sp.signal.fftconvolve(
+      padded[:num_rows], kernel[::-1, np.newaxis], mode='valid', axes=0
+  )
+  # |k_i|^2 = |kernel[:iterations - i]|^2.
+  prefix_norms = np.concatenate([[0.0], np.cumsum(kernel**2)])
+  squared_norms = prefix_norms[
+      np.clip(iterations - np.arange(num_shifts), 0, kernel.size)
+  ]
+  return dot_products, squared_norms
+
+
+@functools.lru_cache(maxsize=1)
+def _balls_in_bins_first_mode(
+    iterations: int,
+    cycle_length: int,
+    c_col_tuple: tuple[float, ...],
+) -> np.ndarray:
+  """Computes and caches Cx for x = 1 in every cycle_length-th round from 0.
+
+  Since C is lower-triangular Toeplitz, the mode for the pattern starting at
+  round j is this mode shifted down by j rows (and truncated).
+  """
+  # Need a tuple input for caching.
+  c_col = np.array(c_col_tuple)
+  x = (np.arange(iterations) % cycle_length == 0).astype(float)
+  return _banded_c_times_x(c_col, x)
+
+
 @functools.lru_cache(maxsize=1)
 def _all_balls_in_bins_modes(
     iterations: int,
     cycle_length: int,
     c_col_tuple: tuple[float, ...],
 ) -> np.ndarray:
-  """Computes and caches all modes induced by balls-in-bins."""
-  # Need a tuple input for caching.
-  c_col = np.array(c_col_tuple)
-  x = np.arange(iterations) % cycle_length == 0
-  first_mode = _banded_c_times_x(c_col, x)
-  zeros_vector = np.zeros(cycle_length, dtype=np.float32)
-  return sp.linalg.toeplitz(first_mode, zeros_vector)
+  """Computes and caches all unique modes induced by balls-in-bins."""
+  first_mode = _balls_in_bins_first_mode(iterations, cycle_length, c_col_tuple)
+  return sp.linalg.toeplitz(
+      first_mode, np.zeros(min(cycle_length, iterations + 1))
+  )
 
 
-def _generate_balls_in_bins_sample(
+def balls_in_bins_modes(
+    strategy: batch_selection.BallsInBinsSampling, c_col: np.ndarray
+) -> np.ndarray:
+  """Returns the modes of the mixture induced by balls-in-bins sampling.
+
+  When ``strategy.cycle_length > strategy.iterations``, the
+  ``strategy.cycle_length - strategy.iterations`` duplicate zero modes are
+  compressed into a single trailing zero column.
+
+  Args:
+    strategy: The balls-in-bins sampling strategy.
+    c_col: The non-zero entries in the first column of C. Should be non-negative
+      and 1D.
+
+  Returns:
+    An array of shape ``(strategy.iterations, min(strategy.cycle_length,
+    strategy.iterations + 1))`` whose columns are the modes of the positive
+    distribution in the dominating pair.
+
+    - If ``strategy.cycle_length <= strategy.iterations``, the positive
+      distribution chooses a mode uniformly at random.
+    - If ``strategy.cycle_length > strategy.iterations``, the last mode is the
+      all-zeros vector. This mode is chosen with probability
+      ``(strategy.cycle_length - strategy.iterations) / strategy.cycle_length``
+      and the other modes each with probability ``1 / strategy.cycle_length``.
+  """
+  _validate_c_col(c_col)
+  return _all_balls_in_bins_modes(
+      strategy.iterations,
+      strategy.cycle_length,
+      tuple(c_col[: strategy.iterations]),
+  )
+
+
+def _sample_balls_in_bins_modes(
     iterations: int,
     cycle_length: int,
-    noise_multiplier: float,
     c_col: np.ndarray,
-    seed: Seed = None,
+    rng: np.random.Generator,
     positive_sample: bool = True,
     num_samples: int = 1,
 ) -> np.ndarray:
-  """Sample from the dominating pair for DP-BandMF using balls-in-bins sampling.
+  """Samples Cx for the distribution on x induced by balls-in-bins sampling.
 
   See `Choquette-Choo et al. (2024) <https://arxiv.org/abs/2410.06266>`_ for
   details.
@@ -140,11 +241,9 @@ def _generate_balls_in_bins_sample(
   Args:
     iterations: The number of iterations of DP-MF.
     cycle_length: The length of each cycle of balls-in-bins sampling.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D.
-    seed: The rng or seed to use for sampling.
+    rng: The rng to use for sampling.
     positive_sample: If ``True``, we sample from the distribution in the
       dominating pair corresponding to the case where the sensitive example is
       included. Otherwise, we sample from the other case in the dominating pair,
@@ -152,40 +251,38 @@ def _generate_balls_in_bins_sample(
     num_samples: The number of samples to generate.
 
   Returns:
-    A sample from the dominating PLD for DP-BandMF using balls-in-bins sampling.
+    Modes of shape ``(iterations, num_samples)``.
   """
   _validate.positive(iterations=iterations)
   _validate.positive(cycle_length=cycle_length)
   if c_col.size > iterations:
     c_col = c_col[:iterations]
-  rng = np.random.default_rng(seed)
-  if positive_sample:
-    # Add Cx to the Gaussian noise, where x is a vector which is 1 in every
-    # b-th coordinate starting at a random position in {0, 1, ..., b-1} and 0
-    # otherwise.
-    possible_modes = _all_balls_in_bins_modes(
-        iterations, cycle_length, tuple(c_col)
-    )
-    counts = rng.multinomial(
-        n=num_samples, pvals=np.full(cycle_length, 1.0 / cycle_length)
-    )
-    mode = np.repeat(possible_modes, repeats=counts, axis=1)
-  else:
-    mode = np.zeros((iterations, num_samples))
-  return rng.normal(loc=mode, scale=noise_multiplier)
+  if not positive_sample:
+    return np.zeros((iterations, num_samples))
+  # Cx, where x is a vector which is 1 in every b-th coordinate starting at a
+  # random position in {0, 1, ..., b-1} and 0 otherwise.
+  possible_modes = _all_balls_in_bins_modes(
+      iterations, cycle_length, tuple(c_col)
+  )
+  num_modes = possible_modes.shape[1]  # min(cycle_length, iterations + 1)
+  pvals = np.full(num_modes, 1.0 / cycle_length)
+  # No-op unless cycle_length > iterations, in which case we have a zero mode
+  # with probability (cycle_length - iterations) / cycle_length.
+  pvals[-1] += (cycle_length - num_modes) / cycle_length
+  counts = rng.multinomial(n=num_samples, pvals=pvals)
+  return np.repeat(possible_modes, repeats=counts, axis=1)
 
 
-def _generate_cyclic_poisson_sample(
+def _sample_cyclic_poisson_modes(
     iterations: int,
     cycle_length: int,
-    noise_multiplier: float,
     c_col: np.ndarray,
+    rng: np.random.Generator,
     sampling_prob: float = 1.0,
-    seed: Seed = None,
     positive_sample: bool = True,
     num_samples: int = 1,
 ) -> np.ndarray:
-  """Sample from the dominating pair using random-shift cyclic Poisson.
+  """Samples Cx for the distribution on x induced by cyclic Poisson sampling.
 
   See `Choquette-Choo et al. (2024) <https://arxiv.org/abs/2410.06266>`__ for
   details.
@@ -193,13 +290,11 @@ def _generate_cyclic_poisson_sample(
   Args:
     iterations: The number of iterations of DP-MF.
     cycle_length: The cycle length of cyclic Poisson sampling.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D.
+    rng: The rng to use for sampling.
     sampling_prob: The probability an example is sampled in the iterations it is
       eligible to be sampled in.
-    seed: The rng or seed to use for sampling.
     positive_sample: If ``True``, we sample from the distribution in the
       dominating pair corresponding to the case where the sensitive example is
       included. Otherwise, we sample from the other case in the dominating pair,
@@ -207,14 +302,12 @@ def _generate_cyclic_poisson_sample(
     num_samples: The number of samples to generate.
 
   Returns:
-    A sample from the dominating PLD using cyclic Poisson sampling.
+    Modes of shape ``(iterations, num_samples)``.
   """
   _validate.positive(iterations=iterations)
   _validate.positive(cycle_length=cycle_length)
   _validate.in_range(0.0, 1.0, sampling_prob=sampling_prob)
-  if c_col.size > cycle_length:
-    raise ValueError('c_col must have length <= cycle_length.')
-  rng = np.random.default_rng(seed)
+  _validate.in_range(0, cycle_length, c_col_size=c_col.size)
   mode = np.zeros((iterations, num_samples))
   if positive_sample and c_col.size > 0:
     shifts = rng.integers(cycle_length, size=num_samples)
@@ -226,7 +319,7 @@ def _generate_cyclic_poisson_sample(
     x = eligible & sampled
     r_idx, c_idx = np.where(x)
     _add_banded_c_times_sparse_x(mode, c_col, r_idx, c_idx)
-  return rng.normal(loc=mode, scale=noise_multiplier)
+  return mode
 
 
 def _sample_b_min_sep_positive_modes_no_truncation(
@@ -375,27 +468,24 @@ def _sample_b_min_sep_modes_with_truncation(
   return mode, rest_batch_sizes
 
 
-def _generate_b_min_sep_sample(
+def _sample_b_min_sep_modes(
     strategy: batch_selection.BMinSepSampling,
-    noise_multiplier: float,
     c_col: np.ndarray,
-    seed: Seed = None,
+    rng: np.random.Generator,
     positive_sample: bool = True,
     num_samples: int = 1,
     dataset_size: int | None = None,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-  """Samples from the dominating pair for DP-BandMF using b-min-sep sampling.
+) -> tuple[np.ndarray, np.ndarray | None]:
+  """Samples Cx for the distribution on x induced by b-min-sep sampling.
 
   See `Dong and Ganesh (2026) <https://arxiv.org/abs/2602.09338>`__ for details.
 
   Args:
     strategy: The b-min-sep sampling strategy to use.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D. It is assumed that the length of ``c_col`` is the same as the
       minimum separation parameter in the sampling scheme.
-    seed: The rng or seed to use for sampling.
+    rng: The rng to use for sampling.
     positive_sample: If ``True``, we sample from the distribution in the
       dominating pair corresponding to the case where the sensitive example is
       included. Otherwise, we sample from the other case in the dominating pair,
@@ -405,33 +495,25 @@ def _generate_b_min_sep_sample(
       ``strategy.truncated_batch_size`` is not ``None``.
 
   Returns:
-    Sample(s) from the dominating PLD for DP-BandMF using b-min-sep sampling.
-    If ``strategy.truncated_batch_size`` is not ``None``, we also return an
-    extra array stating the pre-truncation batch sizes excluding the sensitive
-    example.
+    A tuple of (i) modes of shape ``(iterations, num_samples)`` and (ii) if
+    ``strategy.truncated_batch_size`` is not ``None``, an extra array stating
+    the pre-truncation batch sizes excluding the sensitive example, otherwise
+    ``None``.
   """
-  if c_col.size > strategy.min_sep:
-    raise ValueError('c_col must have length less than or equal to min_sep.')
+  _validate.in_range(0, strategy.min_sep, c_col_size=c_col.size)
   if c_col.size > strategy.iterations:
     c_col = c_col[: strategy.iterations]
-  rng = np.random.default_rng(seed)
   if strategy.truncated_batch_size:
-    mode, rest_batch_sizes = _sample_b_min_sep_modes_with_truncation(
+    return _sample_b_min_sep_modes_with_truncation(
         strategy, c_col, rng, num_samples, positive_sample, dataset_size
     )
-  elif positive_sample:
+  if positive_sample:
     mode = _sample_b_min_sep_positive_modes_no_truncation(
         strategy, c_col, rng, num_samples
     )
-    rest_batch_sizes = None
   else:
     mode = np.zeros((strategy.iterations, num_samples))
-    rest_batch_sizes = None
-  output = rng.normal(loc=mode, scale=noise_multiplier)
-  if rest_batch_sizes is None:
-    return output
-  else:
-    return output, rest_batch_sizes
+  return mode, None
 
 
 def generate_sample(
@@ -442,6 +524,7 @@ def generate_sample(
     positive_sample: bool = True,
     num_samples: int = 1,
     dataset_size: int | None = None,
+    mode_scale: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
   """Generates a sample from the dominating pair for amplified DP-BandMF.
 
@@ -464,13 +547,20 @@ def generate_sample(
     positive_sample: If ``True``, we sample from the distribution in the
       dominating pair corresponding to the case where the sensitive example is
       included. Otherwise, we sample from the other case in the dominating pair,
-      where the sensitive example is not included.
+      where the sensitive example is not included. Ignored if ``mode_scale`` is
+      not ``None``.
     num_samples: The number of samples to generate. The default is 1, but it is
       typically much more efficient to generate multiple samples in a single
       call to benefit from vectorization.
     dataset_size: The size of the dataset. Should only be set if accounting for
       the strategy supports truncation, and ``strategy.truncated_batch_size`` is
       not ``None``.
+    mode_scale: If ``None``, we sample from the dominating pair according to
+      ``positive_sample``. Otherwise, the modes of the positive mixture are
+      multiplied by ``mode_scale`` before noise is added, which samples from a
+      stretched mixture that is useful as a proposal distribution for importance
+      sampling (``0`` and ``1`` recover the dominating pair). Only supported for
+      balls-in-bins sampling.
 
   Returns:
     Sample(s) from the dominating PLD for DP-BandMF using balls-in-bins
@@ -480,109 +570,123 @@ def generate_sample(
   """
   _validate.in_range(0, np.inf, noise_multiplier=noise_multiplier)
   _validate_c_col(c_col)
+  if mode_scale is None:
+    mode_scale = 1.0
+  elif isinstance(strategy, batch_selection.BallsInBinsSampling):
+    positive_sample = True  # The modes of the positive mixture are scaled.
+  else:
+    raise ValueError('mode_scale is only supported for balls-in-bins sampling.')
+  rng = np.random.default_rng(seed)
+  aux = None
   if isinstance(strategy, batch_selection.BallsInBinsSampling):
-    if dataset_size is not None:
-      raise ValueError(
-          'Monte Carlo accounting for balls-in-bins sampling does not support '
-          'truncation (yet), so dataset_size should not be set.'
-      )
-    return _generate_balls_in_bins_sample(
+    _validate.is_none(
+        'Monte Carlo accounting for balls-in-bins sampling does not support '
+        'truncation (yet), so dataset_size should not be set.',
+        dataset_size=dataset_size,
+    )
+    mode = _sample_balls_in_bins_modes(
         iterations=strategy.iterations,
         cycle_length=strategy.cycle_length,
-        noise_multiplier=noise_multiplier,
         c_col=c_col,
-        seed=seed,
+        rng=rng,
         positive_sample=positive_sample,
         num_samples=num_samples,
     )
   elif isinstance(strategy, batch_selection.BMinSepSampling):
-    if dataset_size is None and strategy.truncated_batch_size is not None:
-      raise ValueError(
-          'dataset_size must be set if '
-          'strategy.truncated_batch_size is not None.'
+    if strategy.truncated_batch_size is not None:
+      _validate.not_none(
+          'Required when strategy.truncated_batch_size is set.',
+          dataset_size=dataset_size,
       )
+      _validate.positive(truncated_batch_size=strategy.truncated_batch_size)
     if dataset_size is not None:
       _validate.positive(dataset_size=dataset_size)
-    if strategy.truncated_batch_size is not None:
-      _validate.positive(truncated_batch_size=strategy.truncated_batch_size)
-    return _generate_b_min_sep_sample(
+    mode, aux = _sample_b_min_sep_modes(
         strategy=strategy,
-        noise_multiplier=noise_multiplier,
         c_col=c_col,
-        seed=seed,
+        rng=rng,
         positive_sample=positive_sample,
         num_samples=num_samples,
         dataset_size=dataset_size,
     )
   elif isinstance(strategy, batch_selection.CyclicPoissonSampling):
-    if dataset_size is not None:
-      raise ValueError(
-          'Monte Carlo accounting for cyclic Poisson sampling does not support '
-          'truncation (yet), so dataset_size should not be set.'
-      )
+    _validate.is_none(
+        'Monte Carlo accounting for cyclic Poisson sampling does not support '
+        'truncation (yet), so dataset_size should not be set.',
+        dataset_size=dataset_size,
+    )
     if strategy.partition_type != batch_selection.PartitionType.INDEPENDENT:
       raise ValueError(
           'Monte Carlo accounting for cyclic Poisson sampling does not support '
           'non-cyclic partition types.'
       )
-    return _generate_cyclic_poisson_sample(
+    mode = _sample_cyclic_poisson_modes(
         iterations=strategy.iterations,
         cycle_length=strategy.cycle_length,
-        noise_multiplier=noise_multiplier,
         c_col=c_col,
+        rng=rng,
         sampling_prob=strategy.sampling_prob,
-        seed=seed,
         positive_sample=positive_sample,
         num_samples=num_samples,
     )
   else:
     raise ValueError(f'Unsupported batch selection strategy: {type(strategy)}')
+  sample = rng.normal(loc=mode_scale * mode, scale=noise_multiplier)
+  return sample if aux is None else (sample, aux)
 
 
 def _compute_balls_in_bins_privacy_loss(
     epoch_length: int,
     sample: np.ndarray,
-    noise_multiplier: float,
+    sigma: float,
     c_col: np.ndarray,
+    mode_scale: float = 1.0,
 ) -> np.ndarray:
   """Computes the privacy loss for a sample from balls-in-bins sampling.
 
   Args:
     epoch_length: The length of each epoch (number of bins) for balls-in-bins
       sampling.
-    sample: The sample(s), generated by _generate_balls_in_bins_sample.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of c_col.
+    sample: The sample(s), generated by :func:`generate_sample`.
+    sigma: The noise multiplier of DP-MF. This is multiplied by the clip norm,
+      not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D. Assumed to match the epoch length of balls-in-bins.
+    mode_scale: A scalar by which the modes of the mixture are multiplied. See
+      :func:`compute_privacy_loss`.
 
   Returns:
     The privacy loss of the sample, assuming we sample from the distribution in
     the dominating pair where the sensitive example is included.
   """
   _validate.positive(epoch_length=epoch_length)
-  _validate.positive(noise_multiplier=noise_multiplier)
-  _validate.equal(expected=2, sample_dimension=sample.ndim)
+  _validate.positive(sigma=sigma)
+  _validate.ndim(2, sample=sample)
   iterations = sample.shape[0]
   _validate_c_col(c_col)
   if c_col.size > iterations:
     c_col = c_col[:iterations]
-  modes_matrix = _all_balls_in_bins_modes(
-      iterations, epoch_length, tuple(c_col)
+  # Mode j is the first mode shifted down by j rounds, so this is far cheaper
+  # than multiplying by the dense mode matrix, which is mostly zeros for banded
+  # C.
+  first_mode = _balls_in_bins_first_mode(iterations, epoch_length, tuple(c_col))
+  dot_products, squared_mode_norms = _sliding_dot_products_and_squared_norms(
+      sample, first_mode, num_shifts=min(epoch_length, iterations)
   )
-  # dot_products[i, j] = <mode_i, sample_j>
-  dot_products = np.dot(modes_matrix.T, sample)
-  squared_mode_norms = (modes_matrix**2).sum(axis=0)[:, np.newaxis]
-  llrs = (2 * dot_products - squared_mode_norms) / (2 * noise_multiplier**2)
-  privacy_loss = sp.special.logsumexp(llrs, axis=0) - np.log(epoch_length)
-  return privacy_loss
+  llrs = _normal_llrs(
+      dot_products, squared_mode_norms[:, np.newaxis], sigma, mode_scale
+  )
+  log_sum = sp.special.logsumexp(llrs, axis=0)
+  if epoch_length > iterations:
+    log_sum = np.logaddexp(log_sum, np.log(epoch_length - iterations))
+  return log_sum - np.log(epoch_length)
 
 
 def _compute_cyclic_poisson_privacy_loss(
     cycle_length: int,
     sampling_prob: float,
     sample: np.ndarray,
-    noise_multiplier: float,
+    sigma: float,
     c_col: np.ndarray,
 ) -> np.ndarray:
   """Computes the privacy loss for a sample from cyclic Poisson sampling.
@@ -591,9 +695,9 @@ def _compute_cyclic_poisson_privacy_loss(
     cycle_length: The length of each epoch (number of bins) for cyclic Poisson
       sampling.
     sampling_prob: The probability an example is sampled in a given iteration.
-    sample: The sample(s), generated by _generate_balls_in_bins_sample.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of c_col.
+    sample: The sample(s), generated by :func:`generate_sample`.
+    sigma: The noise multiplier of DP-MF. This is multiplied by the clip norm,
+      not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D. Assumed to match the epoch length of balls-in-bins.
 
@@ -602,31 +706,18 @@ def _compute_cyclic_poisson_privacy_loss(
     the dominating pair where the sensitive example is included.
   """
   _validate.positive(cycle_length=cycle_length)
-  _validate.positive(noise_multiplier=noise_multiplier)
+  _validate.positive(sigma=sigma)
   _validate.in_range(0, 1, sampling_prob=sampling_prob)
-  _validate.equal(expected=2, sample_dimension=sample.ndim)
+  _validate.ndim(2, sample=sample)
   iterations = sample.shape[0]
   _validate_c_col(c_col)
-  if c_col.size > cycle_length:
-    raise ValueError(
-        'c_col must have length less than or equal to cycle_length.'
-    )
-  if c_col.size == 0:
-    dot_products = np.zeros_like(sample)
-  elif c_col.size == 1:
-    dot_products = c_col[0] * sample
-  else:
-    k = c_col.size
-    dot_products = sp.signal.convolve(sample, c_col[::-1, None], mode='full')
-    dot_products = dot_products[k - 1 : k - 1 + iterations, :]
-  c_sq_cum = np.cumsum(c_col**2)
-  squared_mode_norms = np.full(
-      iterations, c_sq_cum[-1] if c_col.size > 0 else 0.0
+  _validate.in_range(0, cycle_length, c_col_size=c_col.size)
+  dot_products, squared_mode_norms = _sliding_dot_products_and_squared_norms(
+      sample, c_col
   )
-  if c_col.size > 1:
-    squared_mode_norms[-1 : -c_col.size : -1] = c_sq_cum[:-1]
-  unsampled_llrs_num = 2 * dot_products - squared_mode_norms[:, np.newaxis]
-  unsampled_llrs = unsampled_llrs_num / (2 * noise_multiplier**2)
+  unsampled_llrs = _normal_llrs(
+      dot_products, squared_mode_norms[:, np.newaxis], sigma
+  )
   sampled_llrs = np.logaddexp(
       unsampled_llrs + np.log(sampling_prob), np.log1p(-sampling_prob)
   )
@@ -641,7 +732,7 @@ def _compute_cyclic_poisson_privacy_loss(
 def _compute_b_min_sep_privacy_loss_no_truncation(
     strategy: batch_selection.BMinSepSampling,
     samples: np.ndarray,
-    noise_multiplier: float,
+    sigma: float,
     c_col: np.ndarray,
 ) -> np.ndarray:
   """Computes the privacy loss for a sample from b-min-sep sampling.
@@ -656,9 +747,9 @@ def _compute_b_min_sep_privacy_loss_no_truncation(
       it will participate in 1 / (b - 1 + 1 / sampling_prob) fraction of the
       iterations on average, not sampling_prob fraction of the iterations as in
       Poisson sampling.
-    samples: The samples, generated by :func:`_generate_b_min_sep_sample`.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of ``c_col``.
+    samples: The samples, generated by :func:`generate_sample`.
+    sigma: The noise multiplier of DP-MF. This is multiplied by the clip norm,
+      not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D.
 
@@ -674,18 +765,12 @@ def _compute_b_min_sep_privacy_loss_no_truncation(
   # This evaluates the recurrence relation for the privacy loss in Equation (2)
   # of https://arxiv.org/abs/2602.09338. Note that we use log probabilities
   # here, while the paper uses probabilities.
-  kernel = c_col[::-1]
-
-  # Because the dot products are "sliding", it is more efficient to compute them
-  # all at once using convolution, even at the cost of added memory (vs. only
-  # keeping track of one at a time).
-  dot_products = sp.signal.fftconvolve(
-      samples, kernel[:, None], mode='full', axes=0
-  )[c_col.size - 1 :]
-
-  squared_norms = np.ones(n) * (np.linalg.norm(c_col) ** 2)
-  if c_col.size > 1:
-    squared_norms[-c_col.size + 1 :] = np.cumsum(c_col**2)[:-1]
+  dot_products, squared_norms = _sliding_dot_products_and_squared_norms(
+      samples, c_col
+  )
+  # The (log of) N(c_i, sigma^2 I) / N(0, sigma^2 I)(y[i:i+b-1]) for each i,
+  # which are the coefficients appearing in the recurrence relation.
+  normal_llrs = _normal_llrs(dot_products, squared_norms[:, None], sigma)
 
   # We use a circular buffer to only store b suffix losses and avoid having to
   # shift the dynamic program table around. This also allows us to handle
@@ -699,12 +784,7 @@ def _compute_b_min_sep_privacy_loss_no_truncation(
     li_plus_b = suffix_losses_buffer[i % b]
     li_plus_1 = suffix_losses_buffer[(i + 1) % b]
     term1 = log1p_neg_p + li_plus_1
-    # Computes the (log of) N(c_i, sigma^2 I) / N(0, sigma^2 I)(y[i:i+b-1]) for
-    # each i, which are the coefficients appearing in the recurrence relation.
-    normal_llrs = (2 * dot_products[i] - squared_norms[i]) / (
-        2 * noise_multiplier**2
-    )
-    term2 = log_p + normal_llrs + li_plus_b
+    term2 = log_p + normal_llrs[i] + li_plus_b
     suffix_losses_buffer[i % b] = np.logaddexp(term1, term2)
 
   if strategy.warm_start:
@@ -718,7 +798,7 @@ def _compute_b_min_sep_privacy_loss_no_truncation(
 def _compute_b_min_sep_privacy_loss(
     strategy: batch_selection.BMinSepSampling,
     samples: np.ndarray,
-    noise_multiplier: float,
+    sigma: float,
     c_col: np.ndarray,
     rest_batch_sizes: np.ndarray | None = None,
 ) -> np.ndarray:
@@ -734,9 +814,9 @@ def _compute_b_min_sep_privacy_loss(
       it will participate in 1 / (b - 1 + 1 / sampling_prob) fraction of the
       iterations on average, not sampling_prob fraction of the iterations as in
       Poisson sampling.
-    samples: The samples, generated by :func:`_generate_b_min_sep_sample`.
-    noise_multiplier: The noise multiplier of DP-MF. This is multiplied by the
-      clip norm, not accounting for the norm of ``c_col``.
+    samples: The samples, generated by :func:`generate_sample`.
+    sigma: The noise multiplier of DP-MF. This is multiplied by the clip norm,
+      not accounting for the norm of ``c_col``.
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D.
     rest_batch_sizes: The pre-truncation batch sizes excluding the sensitive
@@ -749,7 +829,7 @@ def _compute_b_min_sep_privacy_loss(
   # If no truncation, we can use a more efficient computation.
   if rest_batch_sizes is None:
     return _compute_b_min_sep_privacy_loss_no_truncation(
-        strategy, samples, noise_multiplier, c_col
+        strategy, samples, sigma, c_col
     )
   # Aliases to make the math more readable / terse.
   b = strategy.min_sep
@@ -759,18 +839,9 @@ def _compute_b_min_sep_privacy_loss(
   # This evaluates the recurrence relation for the privacy loss in Equation (2)
   # of https://arxiv.org/abs/2602.09338. Note that we use log probabilities
   # here, while the paper uses probabilities.
-  kernel = c_col[::-1]
-
-  # Because the dot products are "sliding", it is more efficient to compute them
-  # all at once using convolution, even at the cost of added memory (vs. only
-  # keeping track of one at a time).
-  dot_products = sp.signal.fftconvolve(
-      samples, kernel[:, None], mode='full', axes=0
-  )[c_col.size - 1 :]
-
-  squared_norms = np.ones(n) * (np.linalg.norm(c_col) ** 2)
-  if c_col.size > 1:
-    squared_norms[-c_col.size + 1 :] = np.cumsum(c_col**2)[:-1]
+  dot_products, squared_norms = _sliding_dot_products_and_squared_norms(
+      samples, c_col
+  )
 
   # We use a circular buffer to only store b suffix losses and avoid having to
   # shift the dynamic program table around. This also allows us to handle
@@ -801,8 +872,8 @@ def _compute_b_min_sep_privacy_loss(
     not_truncated = ~truncated
 
     if np.any(not_truncated):
-      normal_llrs = (2 * dot_products[i][not_truncated] - squared_norms[i]) / (
-          2 * noise_multiplier**2
+      normal_llrs = _normal_llrs(
+          dot_products[i][not_truncated], squared_norms[i], sigma
       )
       term2_pos[not_truncated] = (
           log_p + normal_llrs + li_plus_b_pos[not_truncated]
@@ -820,14 +891,12 @@ def _compute_b_min_sep_privacy_loss(
       truncation_probs = strategy.truncated_batch_size / (
           rest_batch_sizes[i][truncated] + 1
       )
-      # Double sens = double the dot product, quadruple the squared norm.
-      double_sens_llrs = (
-          2 * dot_products[i][truncated] - 2 * squared_norms[i]
-      ) / (noise_multiplier**2)
-      # Negative sens = negative dot product, no change to squared norm.
-      negative_sens_llrs = (
-          -2 * dot_products[i][truncated] - squared_norms[i]
-      ) / (2 * noise_multiplier**2)
+      double_sens_llrs = _normal_llrs(
+          dot_products[i][truncated], squared_norms[i], sigma, mode_scale=2.0
+      )
+      negative_sens_llrs = _normal_llrs(
+          dot_products[i][truncated], squared_norms[i], sigma, mode_scale=-1.0
+      )
       log_tp = np.log(truncation_probs)
       log1p_neg_tp = np.log1p(-truncation_probs)
       truncation_llrs_pos = np.logaddexp(
@@ -863,8 +932,9 @@ def compute_privacy_loss(
     noise_multiplier: float,
     c_col: np.ndarray,
     aux: np.ndarray | None = None,
+    mode_scale: float = 1.0,
 ) -> np.ndarray:
-  """Computes the privacy loss on a sample from the dominating pair.
+  r"""Computes the privacy loss on a sample from the dominating pair.
 
   This method reports the privacy loss assuming we sample from the distribution
   in the dominating pair where the sensitive example is included. To get the
@@ -886,25 +956,30 @@ def compute_privacy_loss(
     c_col: The non-zero entries in the first column of C. Should be non-negative
       and 1D. Assumed to match the epoch length of balls-in-bins.
     aux: Auxiliary information needed to compute the privacy loss.
+    mode_scale: A scalar :math:`w` by which the modes of the positive mixture
+      :math:`P` are multiplied. The returned value is then :math:`\ln(P_w(y) /
+      Q(y))`, where :math:`P_w` is the stretched mixture (with :math:`P_1 = P`)
+      and :math:`Q` is the negative distribution. This is used to compute
+      importance weights for samples drawn from :math:`P_w`. Currently only
+      supported for balls-in-bins sampling.
 
   Returns:
     The privacy loss of the sample, assuming we sample from the distribution in
     the dominating pair where the sensitive example is included.
   """
-  if sample.shape[0] != strategy.iterations:
-    raise ValueError(
-        "sample's size should be (iterations, num_samples), i.e. the first "
-        'dimension must match the number of iterations of the strategy. Got '
-        f'{sample.shape[0]} and {strategy.iterations}.'
-    )
+  _validate.equal(strategy.iterations, sample_iterations=sample.shape[0])
+  if mode_scale != 1.0 and not isinstance(
+      strategy, batch_selection.BallsInBinsSampling
+  ):
+    raise ValueError('mode_scale is only supported for balls-in-bins sampling.')
   if isinstance(strategy, batch_selection.BallsInBinsSampling):
-    if aux is not None:
-      raise ValueError('aux must be None for balls-in-bins sampling.')
+    _validate.is_none('aux must be None for balls-in-bins sampling.', aux=aux)
     return _compute_balls_in_bins_privacy_loss(
         epoch_length=strategy.cycle_length,
         sample=sample,
-        noise_multiplier=noise_multiplier,
+        sigma=noise_multiplier,
         c_col=c_col,
+        mode_scale=mode_scale,
     )
   elif isinstance(strategy, batch_selection.BMinSepSampling):
     if (strategy.truncated_batch_size is None) != (aux is None):
@@ -912,18 +987,17 @@ def compute_privacy_loss(
           'aux for b-min-sep sampling must be set if and only if '
           'strategy.truncated_batch_size is not None.'
       )
-    if aux is not None and aux.shape != sample.shape:
-      raise ValueError('aux must have the same shape as sample.')
+    if aux is not None:
+      _validate.same_shape(sample=sample, aux=aux)
     return _compute_b_min_sep_privacy_loss(
         strategy=strategy,
         samples=sample,
-        noise_multiplier=noise_multiplier,
+        sigma=noise_multiplier,
         c_col=c_col,
         rest_batch_sizes=aux,
     )
   elif isinstance(strategy, batch_selection.CyclicPoissonSampling):
-    if aux is not None:
-      raise ValueError('aux must be None for cyclic Poisson sampling.')
+    _validate.is_none('aux must be None for cyclic Poisson sampling.', aux=aux)
     if strategy.partition_type != batch_selection.PartitionType.INDEPENDENT:
       raise ValueError(
           'Only INDEPENDENT partition type is supported for cyclic '
@@ -933,7 +1007,7 @@ def compute_privacy_loss(
         cycle_length=strategy.cycle_length,
         sampling_prob=strategy.sampling_prob,
         sample=sample,
-        noise_multiplier=noise_multiplier,
+        sigma=noise_multiplier,
         c_col=c_col,
     )
   else:

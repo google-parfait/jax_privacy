@@ -57,8 +57,7 @@ def _validate_slack_config(
     return
   if isinstance(slack, bool) or not isinstance(slack, int):
     raise TypeError('slack must be a Python integer or None.')
-  if slack <= 0:
-    raise ValueError('slack must be positive.')
+  _validate.positive(slack=slack)
   if grid_scale is not None:
     raise ValueError('slack is not supported with discrete grid clipping.')
   # We may want to support one slack vector per leaf in the future.
@@ -133,8 +132,10 @@ class BoundedSensitivityCallable:
         padding (``True``) vs. real data (``False``).  Padding examples are
         zeroed out after clipping but before summation, so they contribute
         exactly zero to the aggregated output and do not affect the formal
-        sensitivity guarantee.  When omitted, all examples are treated as real.
-        For a full guide, see `Using is_padding_example
+        sensitivity guarantee.  Floating-point leaves of per-example auxiliary
+        outputs and norms at padding positions are set to ``NaN``.  When
+        omitted, all examples are treated as real. For a full guide, see `Using
+        is_padding_example
         <https://jax-privacy.readthedocs.io/en/latest/sharp_edges_variable_batch_sizes.html#using-is-padding-example>`_.
       **kwargs: Forwards all keyword arguments to the underlying function.
 
@@ -171,22 +172,6 @@ class BoundedSensitivityCallable:
         return self.l2_norm_bound
       case _:
         raise ValueError(f'Unsupported {neighboring_relation=}')
-
-
-def _compute_pytree_l2_norm(
-    pytree: PyTree,
-    min_dtype: jnp.dtype = jnp.float32,
-) -> jax.Array:
-  """Computes the L2 norm of a PyTree in at least `min_dtype` precision."""
-
-  # Upcast per leaf to avoid float16 overflow/underflow without full-tree copy.
-  def _leaf_squared_norm(x: jax.Array) -> jax.Array:
-    compute_dtype = jnp.promote_types(x.dtype, min_dtype)
-    x_promoted = x.astype(compute_dtype)
-    return jnp.sum(x_promoted * x_promoted)
-
-  squared_norms = [_leaf_squared_norm(x) for x in jax.tree.leaves(pytree)]
-  return jnp.sqrt(sum(squared_norms))
 
 
 def clip_pytree(
@@ -276,11 +261,13 @@ def clip_pytree(
     return ClippedTreeAndNorm(clipped=clipped, norm=norms)
 
   # -- Global Norm --
-  if isinstance(clip_norm, numbers.Real) and clip_norm < 0:
-    raise ValueError(f'clip_norm must be non-negative, got {clip_norm=}.')
+  if isinstance(clip_norm, numbers.Real):
+    _validate.non_negative(clip_norm=clip_norm)
 
   clip_norm = jnp.maximum(clip_norm, 0.0)
-  l2_norm = _compute_pytree_l2_norm(pytree)
+  # Cast to float (float32, or float64 when x64 is enabled) to prevent
+  # low-precision overflow/underflow; XLA fuses the cast into the reduction.
+  l2_norm = optax.tree.norm(optax.tree.cast(pytree, float))
   scale = jnp.minimum(1.0, clip_norm / l2_norm)
   if rescale_to_unit_norm:
     scale = jax.lax.select(clip_norm > 0, scale / clip_norm, 1 / l2_norm)
@@ -305,6 +292,18 @@ def _maybe_zero(clipped, l2_norm, is_padding, nan_safe=True):
     )
     should_zero = should_zero | ~all_finite
   return jax.tree.map(lambda x: jnp.where(should_zero, 0, x), clipped)
+
+
+def _mask_padding(pytree: PyTree, is_padding_example: jax.Array) -> PyTree:
+  """Sets floating-point leaves at padding positions to NaN."""
+
+  def _mask_leaf(x: jax.Array) -> jax.Array:
+    if not jnp.issubdtype(jnp.asarray(x).dtype, jnp.floating):
+      return x
+    mask = jnp.expand_dims(is_padding_example, tuple(range(1, x.ndim)))
+    return jnp.where(mask, jnp.nan, x)
+
+  return jax.tree.map(_mask_leaf, pytree)
 
 
 def _adjusted_clip_norm(
@@ -475,17 +474,10 @@ def _maybe_squeeze_axis_1(x: jax.Array) -> jax.Array:
 
 def _validate_is_padding_example(is_padding_example, batch_size: int):
   """Validates the is_padding_example array."""
-  if is_padding_example.ndim != 1:
-    raise ValueError(
-        'is_padding_example must be a 1-D array, got'
-        f' ndim={is_padding_example.ndim}.'
-    )
-  if is_padding_example.shape[0] != batch_size:
-    raise ValueError(
-        f'is_padding_example has shape {is_padding_example.shape} but'
-        f' batch has size {batch_size}. The leading dimensions must'
-        ' match.'
-    )
+  _validate.ndim(1, is_padding_example=is_padding_example)
+  _validate.equal(
+      batch_size, is_padding_example_len=is_padding_example.shape[0]
+  )
   if is_padding_example.dtype != jnp.bool_:
     raise ValueError(
         'is_padding_example must have dtype bool, got'
@@ -538,7 +530,8 @@ def clipped_fun(
       This function guarantees that per-example outputs only depend on the data
       for the same example. This allows maximum flexibility for the caller
       to aggregate these as desired (possibly with a DP mean, median, quantile,
-      or histogram mechanism).
+      or histogram mechanism). Floating-point leaves of these outputs are
+      ``NaN`` at padding positions (see ``is_padding_example``).
 
   Args:
     fun: The function to be clipped.
@@ -635,7 +628,7 @@ def clipped_fun(
   fun = _normalize_fun_to_return_aux(fun, has_aux)
 
   def clipped_fn(*args, is_padding_example=None, **kwargs):
-    batch_size = _validate.batch([args[i] for i in batch_argnums])
+    batch_size = _validate.batched([args[i] for i in batch_argnums])
     if is_padding_example is None:
       is_padding_example = jnp.zeros(batch_size, dtype=jnp.bool_)
     else:
@@ -692,6 +685,7 @@ def clipped_fun(
       # downstream (e.g. in Keras metrics). To fix this, we squeeze the axis 1
       # of aux outputs.
       aux = jax.tree.map(_maybe_squeeze_axis_1, aux)
+    aux, norms = _mask_padding((aux, norms), is_padding_example)
     if normalize_by != 1.0:
       clipped_values = jax.tree.map(lambda x: x / normalize_by, clipped_values)
 
@@ -725,18 +719,13 @@ def clipped_fun(
 
 def _validate_static_args(argnums, batch_argnums, normalize_by):
   """Validates the argnums and batch_argnums inputs are compatible."""
-  if normalize_by <= 0.0:
-    raise ValueError(f'normalize_by must be > 0, got {normalize_by}.')
+  _validate.positive(normalize_by=normalize_by)
   if isinstance(argnums, int):
     argnums = (argnums,)
   if isinstance(batch_argnums, int):
     batch_argnums = (batch_argnums,)
-  if not batch_argnums:
-    raise ValueError('Batch Argnums must not be empty.')
-  if min(argnums + batch_argnums) < 0:
-    raise ValueError(
-        f'argnums={argnums} and batch_argnums={batch_argnums} must be >= 0.'
-    )
+  _validate.non_empty(batch_argnums=batch_argnums)
+  _validate.non_negative(argnums=argnums, batch_argnums=batch_argnums)
   shared_argnums = set(argnums) & set(batch_argnums)
   if shared_argnums:
     raise ValueError(
@@ -826,7 +815,10 @@ def clipped_grad(
       function guarantees that per-example outputs only depend on the data for
       the same example. This allows maximum flexibility for the caller to
       aggregate these as desired (possibly with a DP mean, median, quantile,
-      or histogram mechanism).
+      or histogram mechanism). Floating-point leaves of these outputs are
+      ``NaN`` at padding positions (see ``is_padding_example``), so callers
+      should filter padding or use NaN-aware reductions such as
+      ``jnp.nanmean``.
 
   Args:
     fun: The function to be differentiated, which should return a scalar loss
@@ -872,17 +864,25 @@ def clipped_grad(
     return_values: If ``True``, the transformed function will also return the
       per-example values, before clipping.
     return_grad_norms: If ``True``, the transformed function will also return
-      the per-example gradient norms, before clipping. If ``l2_clip_norm`` is a
-      scalar, it returns a single global norm for the entire gradient PyTree. If
-      ``l2_clip_norm`` is a PyTree, it returns a matching PyTree structure where
-      each leaf contains the L2 norm of the corresponding subtree in the
-      gradient PyTree.
+      the per-example L2 norms of the gradient *after*
+      ``pre_clipping_transform`` and before clipping, i.e., the norms that are
+      compared against ``l2_clip_norm`` to decide whether each example is
+      clipped (and from which SlaClip slack is built). With the default identity
+      transform these are the norms of the raw gradients. If ``l2_clip_norm`` is
+      a scalar, it returns a single global norm for the entire transformed
+      gradient PyTree. If ``l2_clip_norm`` is a PyTree, it returns a matching
+      PyTree structure where each leaf contains the L2 norm of the corresponding
+      subtree in the transformed gradient PyTree. When ``grid_scale`` is set,
+      gradients are clipped to a threshold slightly below ``l2_clip_norm`` (to
+      leave room for rounding), so ``grad_norms > l2_clip_norm`` slightly
+      undercounts clipped examples.
     pre_clipping_transform: An optional function to apply to the per-example
       gradients before clipping. The function should consume the gradient pytree
       for a single example and return a new pytree (possibly with different
       structure). Can be used to e.g., scale the leaves of the pytree to
       accommodate preconditioner clipping. Does not affect the sensitivity
-      guarantee.
+      guarantee. Norms returned via ``return_grad_norms`` are computed on the
+      transformed gradient.
     microbatch_size: If set, input groups are formed into microbatches of this
       size. These microbatches are then processed sequentially, with operations
       on the groups within each microbatch being vectorized using
@@ -945,30 +945,29 @@ def clipped_grad(
   _validate_static_args(argnums, batch_argnums, normalize_by)
   fun = _normalize_fun_to_return_aux(fun, has_aux)
   value_and_grad_fn = jax.value_and_grad(fun, argnums, has_aux=True)
+  has_inner_aux = has_aux or return_values
 
   def grad_fn(*args, **kwargs):
     value_and_aux, grad = value_and_grad_fn(*args, **kwargs)
     result = pre_clipping_transform(grad)
-    grad_norms_val = jax.tree.map(
-        lambda _, g: optax.tree.norm(g), l2_clip_norm, grad
-    )
-    if has_aux or return_values or return_grad_norms:
+    if has_inner_aux:
       aux = AuxiliaryOutput(
           values=value_and_aux[0] if return_values else None,
-          grad_norms=grad_norms_val if return_grad_norms else None,
+          grad_norms=None,
           aux=value_and_aux[1] if has_aux else None,
       )
       return result, aux
     return result
 
-  return clipped_fun(
+  clipped_fun_callable = clipped_fun(
       grad_fn,
-      has_aux=has_aux or return_values or return_grad_norms,
+      has_aux=has_inner_aux,
       batch_argnums=batch_argnums,
       l2_clip_norm=l2_clip_norm,
       keep_batch_dim=keep_batch_dim,
       rescale_to_unit_norm=rescale_to_unit_norm,
       normalize_by=normalize_by,
+      return_norms=return_grad_norms,
       microbatch_size=microbatch_size,
       nan_safe=nan_safe,
       dtype=dtype,
@@ -976,4 +975,23 @@ def clipped_grad(
       spmd_axis_name=spmd_axis_name,
       grid_scale=grid_scale,
       slack=slack,
+  )
+  if not return_grad_norms:
+    return clipped_fun_callable
+
+  def clipped_grad_with_norms(*args, is_padding_example=None, **kwargs):
+    result = clipped_fun_callable(
+        *args, is_padding_example=is_padding_example, **kwargs
+    )
+    if has_inner_aux:
+      clipped_grads, (aux, norms) = result
+    else:
+      clipped_grads, norms = result
+      aux = AuxiliaryOutput(values=None, grad_norms=None, aux=None)
+    return clipped_grads, aux._replace(grad_norms=norms)
+
+  return BoundedSensitivityCallable(
+      clipped_grad_with_norms,
+      clipped_fun_callable.l2_norm_bound,
+      has_aux=True,
   )

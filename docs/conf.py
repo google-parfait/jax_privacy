@@ -48,7 +48,7 @@ sys.path.insert(0, os.path.abspath('..'))
 project = 'JAX Privacy'
 copyright = '2026, Google DeepMind'  # pylint: disable=redefined-builtin
 author = 'Google DeepMind'
-release = '2.3.0.dev0'
+release = '2.5.0'
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -105,7 +105,7 @@ exclude_patterns = ['_build', 'Thumbs.db', '.DS_Store']
 html_theme = 'sphinx_book_theme'
 html_theme_options = {
     'show_toc_level': 2,
-    'repository_url': 'https://github.com/google-deepmind/jax_privacy',
+    'repository_url': 'https://github.com/google-parfait/jax_privacy',
     'use_repository_button': True,
 }
 

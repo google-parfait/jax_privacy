@@ -81,7 +81,6 @@ def batch_dataset(
 ) -> tf.data.Dataset:
   """Batches the data into batches of the given size."""
   return (
-      # pyrefly: ignore[bad-argument-type]
       tf.data.Dataset.from_tensor_slices((x, y))
       .shuffle(buffer_size=1024)
       .batch(batch_size, drop_remainder=True)
@@ -125,7 +124,6 @@ def main(_):
       target_epsilon=1.0,
       target_delta=1e-5,
   )
-  noise_rng = random.key(42)
   grad_and_value_fn = jax_privacy.clipped_grad(
       loss_fn,
       l2_clip_norm=clipping_norm,
@@ -137,7 +135,7 @@ def main(_):
       dp_accounting.NeighboringRelation.REPLACE_ONE
   )
   privatizer = noise_addition.gaussian_privatizer(
-      stddev=noise_multiplier * sensitivity, prng_key=noise_rng
+      stddev=noise_multiplier * sensitivity, rng=42
   )
   noise_state = privatizer.init(model_params)
 

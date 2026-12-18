@@ -20,8 +20,20 @@ more samples. In such cases, we recommend parallelizing sample generation. It
 may also be good to discretize the samples by rounding up to the nearest
 multiplier of some float and store the discretized samples as a histogram, since
 this reduces the memory overhead.
+
+Samples are drawn with importance sampling, which bounds each weighted sample by
+a constant B < 1 and so reduces the number of samples needed by roughly a factor
+of B. B depends on the noise multiplier (through the ratio of the largest mode
+norm to the noise scale), and so does the number of samples drawn for it. Where
+B is not small enough to pay for the extra cost of an importance-sampled draw,
+plain Monte Carlo is used for that noise multiplier.
+
+The dominating pair must be checked in both directions. The reverse direction
+admits an analytic upper bound, so wherever that bound already meets the
+verification threshold, only the forward direction needs to be sampled.
 """
 
+import functools
 import math
 
 from absl import app
@@ -29,7 +41,7 @@ import dp_accounting
 from jax_privacy import accounting
 from jax_privacy import batch_selection
 from jax_privacy.experimental.monte_carlo import delta_calculation
-from jax_privacy.experimental.monte_carlo import sample_generation
+from jax_privacy.experimental.monte_carlo import importance_sampling
 import numpy as np
 
 
@@ -48,11 +60,6 @@ C_COL = C_COL / np.linalg.norm(C_COL)
 
 
 def main(_) -> None:
-  minimum_samples = delta_calculation.minimum_samples_to_calibrate(
-      BASE_DELTA, DELTA
-  )
-  print(f'Minimum samples to calibrate: {minimum_samples}')
-
   # We figure out a lower and upper bound on the noise multiplier necessary to
   # achieve (EPSILON, BASE_DELTA)-DP, and then define a sweep between these
   # bounds. Note that this is calibrating to BASE_DELTA, not DELTA.
@@ -96,38 +103,65 @@ def main(_) -> None:
   strategy = batch_selection.BallsInBinsSampling(
       cycle_length=EPOCH_LENGTH, iterations=ITERATIONS
   )
-  positive_samples = []
-  negative_samples = []
-  # This for loop is massively parallelizable! In addition, for larger numbers
-  # of samples, we need multiple calls to get_privacy_loss_sample with smaller
-  # values of num_samples to avoid out of memory errors. These calls can also
-  # be massively parallelized. For practical applications, we recommend
-  # parallelizing across these two dimensions in whatever manner best fits your
-  # workflow.
-  for nm in nm_sweep:
-    per_nm_positive_samples, _ = sample_generation.get_privacy_loss_sample(
-        strategy=strategy,
-        noise_multiplier=nm,
-        c_col=C_COL,
-        positive_sample=True,
-        num_samples=minimum_samples,
+
+  # The bound on the weighted samples for each noise multiplier (1 where
+  # importance sampling is not worthwhile and plain Monte Carlo is used), and
+  # the number of samples each then needs.
+  support_bounds = [
+      importance_sampling.support_bound(strategy, nm, C_COL, EPSILON)
+      for nm in nm_sweep
+  ]
+  num_samples = delta_calculation.minimum_samples_per_verification(
+      BASE_DELTA, DELTA, support_bounds
+  )
+  plain_num_samples = delta_calculation.minimum_samples_to_calibrate(
+      BASE_DELTA, DELTA
+  )
+  print(
+      f'Minimum samples to calibrate: {num_samples.sum()} over the sweep'
+      f' (importance sampling, support bounds {min(support_bounds):.3f} to'
+      f' {max(support_bounds):.3f}) vs {plain_num_samples * len(nm_sweep)}'
+      ' (plain Monte Carlo)'
+  )
+
+  # These calls are massively parallelizable! In addition, for larger numbers
+  # of samples, we need multiple calls to get_importance_sampled_privacy_loss
+  # with smaller values of num_samples to avoid out of memory errors. These
+  # calls can also be massively parallelized. For practical applications, we
+  # recommend parallelizing across these two dimensions in whatever manner best
+  # fits your workflow.
+  positives, negatives = [], []
+  for nm, n in zip(nm_sweep, num_samples):
+    sample = functools.partial(
+        importance_sampling.get_importance_sampled_privacy_loss,
+        strategy,
+        nm,
+        C_COL,
+        EPSILON,
+        num_samples=n,
     )
-    per_nm_negative_samples, _ = sample_generation.get_privacy_loss_sample(
-        strategy=strategy,
-        noise_multiplier=nm,
-        c_col=C_COL,
-        positive_sample=False,
-        num_samples=minimum_samples,
+    positives.append(sample(positive_sample=True))
+    # Where the reverse direction provably meets the verification threshold
+    # BASE_DELTA, only the forward direction needs sampling. The bound decreases
+    # with the noise multiplier, so this is a prefix of the sweep.
+    reverse_bound = importance_sampling.reverse_divergence_bound(
+        strategy, nm, C_COL, EPSILON
     )
-    positive_samples.append(per_nm_positive_samples)
-    negative_samples.append(per_nm_negative_samples)
+    negatives.append(
+        sample(positive_sample=False) if reverse_bound > BASE_DELTA else None
+    )
+  print(
+      'Sampled the reverse direction for'
+      f' {sum(s is not None for s in negatives)} of {len(nm_sweep)} noise'
+      ' multipliers'
+  )
 
   passes_verification, best_nm_index = (
       delta_calculation.perform_calibration_from_samples(
           EPSILON,
           DELTA,
-          positive_samples=positive_samples,
-          negative_samples=negative_samples,
+          positive_samples=positives,
+          negative_samples=negatives,
       )
   )
   if passes_verification:

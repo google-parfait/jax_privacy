@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
+import itertools
+
 from absl.testing import absltest
 from absl.testing import parameterized
 from jax_privacy import batch_selection
 from jax_privacy.experimental.monte_carlo import sample_generation
 import numpy as np
+import scipy
 
 # Reused test case inputs for b-min-sep sampling.
 _DP_SGD_MODES = [
@@ -65,7 +69,94 @@ _COLD_START_DISTRIBUTION = np.array([1 / 4, 1 / 4, 1 / 4, 1 / 8, 1 / 8])
 _WARM_START_DISTRIBUTION = np.array([1 / 6, 1 / 6, 1 / 3, 1 / 6, 1 / 6])
 
 
+def _assert_mode_frequencies(
+    samples: np.ndarray,
+    modes: Sequence[np.ndarray],
+    distribution: np.ndarray,
+) -> None:
+  """Asserts the frequency of each mode among samples is within 6 sigma."""
+  num_samples = samples.shape[1]
+  # matches[i, j] is True if sample i equals mode j.
+  matches = np.isclose(
+      samples.T[:, None, :], np.asarray(modes)[None, :, :], atol=1e-6
+  ).all(axis=-1)
+  differences = np.abs(matches.sum(axis=0) - num_samples * distribution)
+  stdev = np.sqrt(num_samples * distribution * (1 - distribution))
+  assert np.all(differences <= 6 * stdev), (differences, stdev)
+
+
+def _brute_force_b_min_sep_privacy_loss(
+    strategy: batch_selection.BMinSepSampling,
+    samples: np.ndarray,
+    noise_multiplier: float,
+    c_col: np.ndarray,
+) -> np.ndarray:
+  """Privacy loss by enumerating all participation patterns (no truncation)."""
+  b, p, n = strategy.min_sep, strategy.sampling_prob, strategy.iterations
+  c_matrix = scipy.linalg.toeplitz(
+      np.concatenate([c_col, np.zeros(n - c_col.size)]), np.zeros(n)
+  )
+  # Probability that the last participation before round 0 was at round
+  # -b + i, for i in range(b). Without warm start, it is always at -b.
+  if strategy.warm_start:
+    initial_probs = np.full(b, p / (1 + (b - 1) * p))
+    initial_probs[0] = 1 / (1 + (b - 1) * p)
+  else:
+    initial_probs = np.array([1.0])
+  log_terms = []
+  for initial_offset, initial_prob in enumerate(initial_probs):
+    for x in itertools.product([0, 1], repeat=n):
+      last_participation = initial_offset - b
+      log_prob = np.log(initial_prob)
+      for i, x_i in enumerate(x):
+        if i - last_participation < b:
+          if x_i:
+            log_prob = -np.inf
+            break
+          continue
+        log_prob += np.log(p) if x_i else np.log1p(-p)
+        if x_i:
+          last_participation = i
+      if log_prob == -np.inf:
+        continue
+      mode = c_matrix @ np.asarray(x, dtype=float)
+      llrs = (2 * mode @ samples - mode @ mode) / (2 * noise_multiplier**2)
+      log_terms.append(log_prob + llrs)
+  return scipy.special.logsumexp(np.array(log_terms), axis=0)
+
+
 class SampleGenerationTest(parameterized.TestCase):
+
+  @parameterized.product(
+      iterations=[1, 4, 7],
+      kernel_size=[0, 1, 3, 4, 9],
+      num_shifts=[None, 1, 3, 7, 11],
+  )
+  def test_sliding_dot_products_and_squared_norms(
+      self, iterations, kernel_size, num_shifts
+  ):
+    rng = np.random.default_rng(0xBAD5EED)
+    samples = rng.normal(size=(iterations, 3))
+    kernel = rng.normal(size=kernel_size)
+    dot_products, squared_norms = (
+        sample_generation._sliding_dot_products_and_squared_norms(
+            samples, kernel, num_shifts
+        )
+    )
+    # Brute force: k_i is the kernel shifted down by i rounds and cut off at
+    # the last round.
+    if num_shifts is None:
+      num_shifts = iterations
+    shifted_kernels = np.zeros((num_shifts, iterations))
+    for i in range(num_shifts):
+      size = max(min(kernel_size, iterations - i), 0)
+      shifted_kernels[i, i : i + size] = kernel[:size]
+    np.testing.assert_allclose(
+        dot_products, shifted_kernels @ samples, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        squared_norms, (shifted_kernels**2).sum(axis=1), atol=1e-10
+    )
 
   @parameterized.parameters(
       (True, np.array([1.0]), np.array([1.0, 0.0, 1.0, 0.0])),
@@ -94,28 +185,115 @@ class SampleGenerationTest(parameterized.TestCase):
     noise_multiplier = 1e-9
     # The distribution of samples should be evenly divided between the first
     # mode and the second mode, which is just the first mode shifted by 1
-    # position. For positive_sample=False, these are the same.
+    # position. For positive_sample=False, both are zero.
     second_mode = np.zeros_like(first_mode)
     second_mode[1:] = first_mode[:-1]
-    first_mode_count = 0
-    num_samples = 10000
     samples = sample_generation.generate_sample(
         sampling_scheme,
         noise_multiplier,
         c_col,
         positive_sample=positive_sample,
-        num_samples=num_samples,
+        num_samples=10000,
     )
-    for i in range(num_samples):
-      is_first_mode = np.allclose(samples[:, i], first_mode, atol=1e-6)
-      is_second_mode = np.allclose(samples[:, i], second_mode, atol=1e-6)
-      self.assertTrue(is_first_mode or is_second_mode)
-      if is_first_mode:
-        first_mode_count += 1
-    # 6 standard deviations away from the mean.
     if positive_sample:
-      self.assertGreater(first_mode_count, 4700)
-      self.assertLess(first_mode_count, 5300)
+      _assert_mode_frequencies(
+          samples, [first_mode, second_mode], np.array([0.5, 0.5])
+      )
+    else:
+      _assert_mode_frequencies(samples, [first_mode], np.array([1.0]))
+
+  def test_balls_in_bins_modes_compresses_duplicate_zero_modes(self):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=6, iterations=3
+    )
+    c_col = np.array([1.0, 0.5])
+    modes = sample_generation.balls_in_bins_modes(sampling_scheme, c_col)
+    expected_modes = np.array([
+        [1.0, 0.0, 0.0, 0.0],
+        [0.5, 1.0, 0.0, 0.0],
+        [0.0, 0.5, 1.0, 0.0],
+    ])
+    np.testing.assert_allclose(modes, expected_modes)
+
+  def test_generate_balls_in_bins_sample_cycle_above_iterations(self):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=6, iterations=3
+    )
+    c_col = np.array([1.0, 0.5])
+    samples = sample_generation.generate_sample(
+        sampling_scheme,
+        noise_multiplier=1e-9,
+        c_col=c_col,
+        positive_sample=True,
+        num_samples=12000,
+        seed=0xBAD5EED,
+    )
+    modes = sample_generation.balls_in_bins_modes(sampling_scheme, c_col).T
+    _assert_mode_frequencies(
+        samples, modes, np.array([1 / 6, 1 / 6, 1 / 6, 3 / 6])
+    )
+
+  @parameterized.parameters(2.0, -0.5)
+  def test_generate_balls_in_bins_sample_low_noise_with_mode_scale(
+      self, mode_scale
+  ):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=2, iterations=4
+    )
+    samples = sample_generation.generate_sample(
+        sampling_scheme,
+        noise_multiplier=1e-9,
+        c_col=np.array([1.0, 0.5]),
+        num_samples=10000,
+        mode_scale=mode_scale,
+    )
+    modes = mode_scale * np.array([[1.0, 0.5, 1.0, 0.5], [0.0, 1.0, 0.5, 1.0]])
+    _assert_mode_frequencies(samples, modes, np.array([0.5, 0.5]))
+
+  def test_generate_sample_mode_scale_overrides_positive_sample(self):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=2, iterations=4
+    )
+    samples = sample_generation.generate_sample(
+        sampling_scheme,
+        noise_multiplier=1e-9,
+        c_col=np.array([1.0, 0.5]),
+        positive_sample=False,
+        num_samples=10000,
+        mode_scale=-0.5,
+    )
+    modes = -0.5 * np.array([[1.0, 0.5, 1.0, 0.5], [0.0, 1.0, 0.5, 1.0]])
+    _assert_mode_frequencies(samples, modes, np.array([0.5, 0.5]))
+
+  def test_generate_sample_unit_mode_scale_matches_default(self):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=2, iterations=4
+    )
+    kwargs = dict(
+        noise_multiplier=1.0, c_col=np.array([1.0, 0.5]), num_samples=10
+    )
+    np.testing.assert_array_equal(
+        sample_generation.generate_sample(
+            sampling_scheme, seed=0xBAD5EED, mode_scale=1.0, **kwargs
+        ),
+        sample_generation.generate_sample(
+            sampling_scheme, seed=0xBAD5EED, **kwargs
+        ),
+    )
+
+  @parameterized.parameters(
+      batch_selection.BMinSepSampling(
+          min_sep=2, sampling_prob=0.5, iterations=4
+      ),
+      batch_selection.CyclicPoissonSampling(
+          cycle_length=2, sampling_prob=0.5, iterations=4
+      ),
+  )
+  def test_generate_sample_raises_for_mode_scale(self, strategy):
+    with self.assertRaises(ValueError):
+      sample_generation.generate_sample(
+          strategy, 1.0, np.array([1.0]), mode_scale=2.0
+      )
 
   @parameterized.parameters(
       (
@@ -174,24 +352,14 @@ class SampleGenerationTest(parameterized.TestCase):
         iterations=3,
         warm_start=warm_start,
     )
-    mode_counts = np.zeros(len(modes))
-    noise_multiplier = 1e-9
-    num_samples = 10000
     samples = sample_generation.generate_sample(
         sampling_scheme,
-        noise_multiplier,
-        c_col,
+        noise_multiplier=1e-9,
+        c_col=c_col,
         positive_sample=positive_sample,
-        num_samples=num_samples,
+        num_samples=10000,
     )
-    for i, mode in enumerate(modes):
-      for j in range(num_samples):
-        if np.allclose(samples[:, j], mode, atol=1e-6):
-          mode_counts[i] += 1
-    differences = np.abs(mode_counts - num_samples * mode_distribution)
-    stdev = np.sqrt(num_samples * mode_distribution * (1 - mode_distribution))
-    # All within 6 standard deviations
-    assert np.all(differences <= 6 * stdev)
+    _assert_mode_frequencies(samples, modes, mode_distribution)
 
   @parameterized.parameters(
       # Test no warm-start, positive case, dataset size = truncated batch
@@ -300,34 +468,16 @@ class SampleGenerationTest(parameterized.TestCase):
         warm_start=warm_start,
         truncated_batch_size=truncated_batch_size,
     )
-    mode_counts = np.zeros(len(modes))
-    rbs_counts = np.zeros(len(rbs_modes))
-    noise_multiplier = 1e-9
-    num_samples = 10000
     samples, rbs = sample_generation.generate_sample(
         sampling_scheme,
-        noise_multiplier,
-        c_col,
+        noise_multiplier=1e-9,
+        c_col=c_col,
         positive_sample=positive_sample,
-        num_samples=num_samples,
+        num_samples=10000,
         dataset_size=dataset_size,
     )
-    for i, mode in enumerate(modes):
-      for j in range(num_samples):
-        if np.allclose(samples[:, j], mode, atol=1e-6):
-          mode_counts[i] += 1
-    for i, rbs_mode in enumerate(rbs_modes):
-      for j in range(num_samples):
-        if np.allclose(rbs[:, j], rbs_mode, atol=1e-6):
-          rbs_counts[i] += 1
-
-    differences = np.abs(mode_counts - num_samples * mode_distribution)
-    stdev = np.sqrt(num_samples * mode_distribution * (1 - mode_distribution))
-    assert np.all(differences <= 6 * stdev)
-
-    differences = np.abs(rbs_counts - num_samples * rbs_distribution)
-    stdev = np.sqrt(num_samples * rbs_distribution * (1 - rbs_distribution))
-    assert np.all(differences <= 6 * stdev)
+    _assert_mode_frequencies(samples, modes, mode_distribution)
+    _assert_mode_frequencies(rbs, rbs_modes, rbs_distribution)
 
   @parameterized.parameters(
       (
@@ -348,7 +498,7 @@ class SampleGenerationTest(parameterized.TestCase):
           False,
           1 / 2,
           np.array([1.0, 0.5]),
-          np.array([0.0, 0.0, 0.0]),
+          [np.array([0.0, 0.0, 0.0])],
           np.array([1.0]),
       ),
       (
@@ -368,23 +518,14 @@ class SampleGenerationTest(parameterized.TestCase):
         iterations=3,
         partition_type=batch_selection.PartitionType.INDEPENDENT,
     )
-    noise_multiplier = 1e-9
-    num_samples = 10000
     samples = sample_generation.generate_sample(
         sampling_scheme,
-        noise_multiplier,
-        c_col,
+        noise_multiplier=1e-9,
+        c_col=c_col,
         positive_sample=positive_sample,
-        num_samples=num_samples,
+        num_samples=10000,
     )
-    mode_counts = np.zeros(len(modes))
-    for i, mode in enumerate(modes):
-      for j in range(num_samples):
-        if np.allclose(samples[:, j], mode, atol=1e-6):
-          mode_counts[i] += 1
-    differences = np.abs(mode_counts - num_samples * distribution)
-    stdev = np.sqrt(num_samples * distribution * (1 - distribution))
-    assert np.all(differences <= 6 * stdev)
+    _assert_mode_frequencies(samples, modes, distribution)
 
   @parameterized.parameters([
       (
@@ -444,6 +585,85 @@ class SampleGenerationTest(parameterized.TestCase):
         c_col,
     )
     np.testing.assert_allclose(privacy_loss, expected_privacy_loss, atol=1e-6)
+
+  @parameterized.named_parameters(
+      ('dp_sgd', 7, 3, [1.0], 1.0),
+      ('bands_below_cycle', 7, 3, [1.0, 0.5], 1.0),
+      ('bands_equal_cycle', 9, 3, [1.0, 0.5, 0.25], 1.0),
+      ('bands_above_cycle', 10, 3, [1.0, 0.5, 0.25, 0.125, 0.0625], 1.0),
+      ('single_epoch', 6, 6, [1.0, 0.5, 0.25], 1.0),
+      ('cycle_above_iterations', 4, 6, [1.0, 0.5], 1.0),
+      ('c_col_above_iterations', 3, 2, [1.0, 0.5, 0.25, 0.125], 1.0),
+      ('mode_scale', 8, 3, [1.0, 0.5, 0.25], 2.5),
+      ('negative_mode_scale', 8, 3, [1.0, 0.5, 0.25], -0.5),
+  )
+  def test_compute_privacy_loss_balls_in_bins_matches_dense_modes(
+      self, iterations, cycle_length, c_col, mode_scale
+  ):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=cycle_length, iterations=iterations
+    )
+    noise_multiplier, c_col = 0.8, np.array(c_col)
+    samples = np.random.default_rng(0xBAD5EED).normal(size=(iterations, 5))
+    privacy_loss = sample_generation.compute_privacy_loss(
+        sampling_scheme, samples, noise_multiplier, c_col, mode_scale=mode_scale
+    )
+    # Brute-force log P_w(y) / Q(y) by multiplying by the uncompressed dense
+    # mode matrix of shape (iterations, cycle_length).
+    first_mode = sample_generation._balls_in_bins_first_mode(
+        iterations, cycle_length, tuple(c_col[:iterations])
+    )
+    modes = mode_scale * scipy.linalg.toeplitz(
+        first_mode, np.zeros(cycle_length)
+    )
+    llrs = (2 * modes.T @ samples - (modes**2).sum(axis=0)[:, None]) / (
+        2 * noise_multiplier**2
+    )
+    expected = scipy.special.logsumexp(llrs, axis=0) - np.log(cycle_length)
+    np.testing.assert_allclose(privacy_loss, expected, atol=1e-10)
+
+  @parameterized.parameters(0.5, 1.0, 1.5, -0.5)
+  def test_compute_privacy_loss_balls_in_bins_mode_scale(self, mode_scale):
+    sampling_scheme = batch_selection.BallsInBinsSampling(
+        cycle_length=3, iterations=7
+    )
+    noise_multiplier, c_col = 0.8, np.array([1.0, 0.5, 0.25])
+    samples = np.random.default_rng(0xBAD5EED).normal(size=(7, 5))
+    privacy_loss = sample_generation.compute_privacy_loss(
+        sampling_scheme, samples, noise_multiplier, c_col, mode_scale=mode_scale
+    )
+    # Brute-force log P_w(y) / Q(y) over the (scaled) balls-in-bins modes.
+    modes = mode_scale * sample_generation._all_balls_in_bins_modes(
+        7, 3, tuple(c_col)
+    )
+    llrs = (2 * modes.T @ samples - (modes**2).sum(axis=0)[:, None]) / (
+        2 * noise_multiplier**2
+    )
+    expected = scipy.special.logsumexp(llrs, axis=0) - np.log(3)
+    np.testing.assert_allclose(privacy_loss, expected, atol=1e-10)
+    if mode_scale > 0:
+      # Positive scales are equivalent to scaling the strategy matrix.
+      np.testing.assert_allclose(
+          privacy_loss,
+          sample_generation.compute_privacy_loss(
+              sampling_scheme, samples, noise_multiplier, mode_scale * c_col
+          ),
+          atol=1e-10,
+      )
+
+  @parameterized.parameters(
+      batch_selection.BMinSepSampling(
+          min_sep=2, sampling_prob=0.5, iterations=4
+      ),
+      batch_selection.CyclicPoissonSampling(
+          cycle_length=2, sampling_prob=0.5, iterations=4
+      ),
+  )
+  def test_compute_privacy_loss_raises_for_mode_scale(self, strategy):
+    with self.assertRaises(ValueError):
+      sample_generation.compute_privacy_loss(
+          strategy, np.zeros((4, 1)), 1.0, np.array([1.0]), mode_scale=2.0
+      )
 
   @parameterized.parameters([
       (
@@ -591,6 +811,55 @@ class SampleGenerationTest(parameterized.TestCase):
         aux=rest_batch_sizes,
     )
     np.testing.assert_allclose(privacy_loss, expected_privacy_loss, atol=1e-6)
+
+  @parameterized.product(
+      min_sep_and_c_col_size=[(2, 2), (3, 3), (4, 3), (4, 4)],
+      warm_start=[False, True],
+  )
+  def test_compute_privacy_loss_b_min_sep_matches_brute_force(
+      self, min_sep_and_c_col_size, warm_start
+  ):
+    min_sep, c_col_size = min_sep_and_c_col_size
+    sampling_scheme = batch_selection.BMinSepSampling(
+        sampling_prob=0.4,
+        min_sep=min_sep,
+        iterations=6,
+        warm_start=warm_start,
+    )
+    rng = np.random.default_rng(0xBAD5EED)
+    c_col = rng.uniform(0.2, 1.0, size=c_col_size)
+    samples = rng.normal(size=(sampling_scheme.iterations, 5))
+    privacy_loss = sample_generation.compute_privacy_loss(
+        sampling_scheme, samples, 1.0, c_col
+    )
+    expected_privacy_loss = _brute_force_b_min_sep_privacy_loss(
+        sampling_scheme, samples, 1.0, c_col
+    )
+    np.testing.assert_allclose(privacy_loss, expected_privacy_loss, atol=1e-10)
+
+  @parameterized.parameters(False, True)
+  def test_compute_privacy_loss_b_min_sep_no_truncation_events_matches(
+      self, warm_start
+  ):
+    kwargs = dict(
+        sampling_prob=0.4, min_sep=3, iterations=6, warm_start=warm_start
+    )
+    untruncated_scheme = batch_selection.BMinSepSampling(**kwargs)
+    truncated_scheme = batch_selection.BMinSepSampling(
+        truncated_batch_size=1, **kwargs
+    )
+    rng = np.random.default_rng(0xBAD5EED)
+    c_col = rng.uniform(0.2, 1.0, size=3)
+    samples = rng.normal(size=(untruncated_scheme.iterations, 5))
+    # No batch ever reaches truncated_batch_size, so truncation never occurs.
+    rest_batch_sizes = np.zeros_like(samples, dtype=np.int32)
+    privacy_loss = sample_generation.compute_privacy_loss(
+        truncated_scheme, samples, 1.0, c_col, aux=rest_batch_sizes
+    )
+    expected_privacy_loss = sample_generation.compute_privacy_loss(
+        untruncated_scheme, samples, 1.0, c_col
+    )
+    np.testing.assert_allclose(privacy_loss, expected_privacy_loss, atol=1e-10)
 
   @parameterized.parameters([
       (
@@ -765,5 +1034,5 @@ class SampleGenerationTest(parameterized.TestCase):
     _, _ = sample
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
   absltest.main()

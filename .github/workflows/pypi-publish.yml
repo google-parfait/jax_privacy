@@ -1,0 +1,144 @@
+# Copyright 2026 DeepMind Technologies Limited.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+
+name: Publish Python Package (OSS Exit Gate)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: pypi-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish-pypi:
+    name: Build and stage jax-privacy to OSS Exit Gate (PyPI)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - name: Build distribution packages
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Clean up prior failed staging attempt for this exact version (if any)
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import email, glob, os, re, subprocess, sys, tarfile, zipfile
+          seen = set()
+          for path in sorted(glob.glob("dist/*.whl") + glob.glob("dist/*.tar.gz")):
+            if path.endswith(".whl"):
+              with zipfile.ZipFile(path) as zf:
+                for name in zf.namelist():
+                  if name.endswith(".dist-info/METADATA"):
+                    msg = email.message_from_bytes(zf.read(name))
+                    pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
+                    seen.add((pkg, msg["Version"].strip()))
+                    break
+            elif path.endswith(".tar.gz"):
+              with tarfile.open(path, "r:gz") as tf:
+                for member in tf.getmembers():
+                  if member.name.endswith("/PKG-INFO") and member.name.count("/") == 1:
+                    fh = tf.extractfile(member)
+                    if fh is not None:
+                      msg = email.message_from_bytes(fh.read())
+                      pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
+                      seen.add((pkg, msg["Version"].strip()))
+                    break
+          if not seen:
+            raise SystemExit("ERROR: No .whl/.tar.gz metadata found under dist/")
+          for pkg, ver in sorted(seen):
+            desc = subprocess.run([
+                "gcloud", "artifacts", "versions", "describe", ver,
+                f"--package={pkg}", "--project=oss-exit-gate-prod",
+                "--location=us", "--repository=jax-privacy--pypi", "--format=value(name)",
+            ], capture_output=True, text=True)
+            if desc.returncode == 0:
+              print(f"Deleting prior staged attempt: {pkg}@{ver}")
+              subprocess.run([
+                  "gcloud", "artifacts", "versions", "delete", ver,
+                  f"--package={pkg}", "--project=oss-exit-gate-prod",
+                  "--location=us", "--repository=jax-privacy--pypi", "--quiet",
+              ], check=True)
+            elif not re.search(r"NOT_FOUND|not found|404", desc.stderr, re.I):
+              sys.stderr.write(desc.stderr)
+              raise SystemExit(desc.returncode)
+          PY
+      - name: Stage distributions to OSS Exit Gate and upload manifest
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          TWINE_PASSWORD="$(gcloud auth print-access-token)"
+          echo "::add-mask::${TWINE_PASSWORD}"
+          TWINE_USERNAME="oauth2accesstoken"
+          export TWINE_USERNAME TWINE_PASSWORD
+          python -m twine upload \
+            --repository-url "https://us-python.pkg.dev/oss-exit-gate-prod/jax-privacy--pypi/" \
+            dist/*
+          unset TWINE_USERNAME TWINE_PASSWORD
+          MANIFEST_PATH="${RUNNER_TEMP}/manifest-jax-privacy.json"
+          python - "${MANIFEST_PATH}" <<'PY'
+          import email, glob, json, re, sys, tarfile, zipfile
+          pairs = set()
+          for path in sorted(glob.glob("dist/*.whl") + glob.glob("dist/*.tar.gz")):
+            if path.endswith(".whl"):
+              with zipfile.ZipFile(path) as zf:
+                for name in zf.namelist():
+                  if name.endswith(".dist-info/METADATA"):
+                    msg = email.message_from_bytes(zf.read(name))
+                    pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
+                    pairs.add((pkg, msg["Version"].strip()))
+                    break
+            elif path.endswith(".tar.gz"):
+              with tarfile.open(path, "r:gz") as tf:
+                for member in tf.getmembers():
+                  if member.name.endswith("/PKG-INFO") and member.name.count("/") == 1:
+                    fh = tf.extractfile(member)
+                    if fh is not None:
+                      msg = email.message_from_bytes(fh.read())
+                      pkg = re.sub(r"[-_.]+", "-", msg["Name"].strip()).lower()
+                      pairs.add((pkg, msg["Version"].strip()))
+                    break
+          if not pairs:
+            raise SystemExit("ERROR: No .whl/.tar.gz metadata found under dist/ for manifest")
+          manifest = {
+              "publish_all": False,
+              "publishing_groups": [{
+                  "packages": [{"name": pkg, "version": ver} for pkg, ver in sorted(pairs)]
+              }],
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2)
+            fh.write("\n")
+          PY
+          gcloud storage cp "${MANIFEST_PATH}" \
+            "gs://oss-exit-gate-prod-projects-bucket/jax-privacy/pypi/manifests/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          rm -f "${MANIFEST_PATH}"
