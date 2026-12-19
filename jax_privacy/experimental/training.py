@@ -305,6 +305,7 @@ class DPTrainer:
       callback: training.CallbackFn | None = None,
       bucket_ids: np.typing.ArrayLike | None = None,
       bucket_fn: Callable[[Any], int] | None = None,
+      precompile: bool = False,
   ) -> training.TrainingState:
     """Runs the end-to-end DP training loop from ``state.step``.
 
@@ -332,6 +333,11 @@ class DPTrainer:
       bucket_fn: Optional deterministic function mapping a single-example PyTree
         to its bucket ID, called lazily on each step's sampled examples.
         Mutually exclusive with ``bucket_ids``.
+      precompile: If ``True``, compiles :meth:`grad_accum` before the first step
+        for every bucket whose shape is known by then, and reuses the compiled
+        executables during training. ``bucket_fn`` only knows the bucket of
+        ``dataset[0]`` upfront, so pass ``bucket_examples`` to cover every
+        bucket; any other bucket compiles when first sampled.
 
     Returns:
       Final ``TrainingState``.
@@ -360,7 +366,7 @@ class DPTrainer:
     if (n := getattr(self.config, 'num_examples', None)) is not None:
       _validate.equal(n, num_examples=num_examples)
 
-    bucket_ids, pads, default_bucket = self._init_buckets(
+    bucket_ids, pads, default_bucket, known_buckets = self._init_buckets(
         dataset, num_examples, default_pad, bucket_ids, bucket_fn
     )
     sharding = self._batch_sharding()
@@ -373,6 +379,23 @@ class DPTrainer:
         if is_map
         else lambda i: jax.tree.map(lambda x: x[i], dataset)
     )
+
+    compiled = {}
+    if precompile:
+      accum_spec = jax.tree.map(
+          lambda a, p: jax.ShapeDtypeStruct(
+              a.shape, a.dtype, sharding=p.sharding
+          ),
+          jax.eval_shape(init_accum, state.params),
+          state.params,
+      )
+      compiled = _compilation.precompile_grad_accum(
+          self,
+          dataset,
+          state,
+          accum_spec,
+          {b: pads.get(b, default_pad) for b in known_buckets},
+      )
 
     with _compilation.hoist_closed_over_constants():
       # Fast-forward to state.step on resume without loading skipped batches.
@@ -419,7 +442,8 @@ class DPTrainer:
               padding_example=pads.get(bucket, default_pad),
               sharding=sharding,
           )
-          accum, minibatch_aux = self.grad_accum(
+          grad_accum = compiled.get(bucket, self.grad_accum)
+          accum, minibatch_aux = grad_accum(
               state, accum, minibatch, is_pad, minibatch_idx
           )
           del minibatch, is_pad
@@ -467,8 +491,8 @@ class DPTrainer:
       default_pad: Any,
       bucket_ids: np.typing.ArrayLike | None,
       bucket_fn: Callable[[Any], int] | None,
-  ) -> tuple[np.ndarray | None, dict[int, Any], int]:
-    """Validates bucket args and returns (bucket_ids, pads, default_bucket)."""
+  ) -> tuple[np.ndarray | None, dict[int, Any], int, list[int]]:
+    """Validates bucket args and returns (ids, pads, default, known)."""
     is_map = _data_loading.is_map_dataset(dataset)
     pads: dict[int, Any] = dict(enumerate(self.bucket_examples or ()))
     if bucket_ids is not None:
@@ -482,7 +506,7 @@ class DPTrainer:
             b: _bucket_pad(dataset[i], self.padding_example, default_pad)
             for b, i in zip(unique_ids.tolist(), first_idx.tolist())
         }
-      return bucket_ids, pads, int(unique_ids[0])
+      return bucket_ids, pads, int(unique_ids[0]), unique_ids.tolist()
     if bucket_fn is not None:
       ex0 = dataset[0] if is_map else jax.tree.map(lambda x: x[0], dataset)
       b0 = np.asarray([bucket_fn(ex0)])
@@ -492,5 +516,5 @@ class DPTrainer:
         pads[default_bucket] = _bucket_pad(
             ex0, self.padding_example, default_pad
         )
-      return None, pads, default_bucket
-    return np.broadcast_to(0, num_examples), pads, 0
+      return None, pads, default_bucket, [default_bucket, *pads]
+    return np.broadcast_to(0, num_examples), pads, 0, [0]

@@ -25,6 +25,7 @@ is guarded by ``TYPE_CHECKING`` to avoid an import cycle.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 import concurrent.futures
 import contextlib
 import copy
@@ -41,7 +42,10 @@ from jax_privacy import batch_selection
 import numpy as np
 
 if TYPE_CHECKING:
-  from jax_privacy import training  # pylint: disable=g-import-not-at-top
+  # pylint: disable=g-import-not-at-top
+  from jax_privacy import training
+  from jax_privacy.experimental import training as experimental_training
+  # pylint: enable=g-import-not-at-top
 
 PrecompiledFuture: TypeAlias = concurrent.futures.Future[jax.stages.Compiled]
 
@@ -352,3 +356,32 @@ def _autotune(
   future: PrecompiledFuture = concurrent.futures.Future()
   future.set_result(best.compiled)
   return best.trainer, {best.pad: future}
+
+
+def precompile_grad_accum(
+    trainer: experimental_training.DPTrainer,
+    dataset: training.Dataset,
+    state: training.TrainingState,
+    accum: Any,
+    padding_examples: Mapping[int, Any],
+) -> dict[int, jax.stages.Compiled]:
+  """AOT-compiles ``trainer.grad_accum`` once per bucket."""
+  sharding = batch_sharding(trainer.performance_flags.batch_axis_name)
+  is_map = _data_loading.is_map_dataset(dataset)
+  sizes = trainer.minibatch_size
+  compiled: dict[int, jax.stages.Compiled] = {}
+  with hoist_closed_over_constants():
+    for bucket, padding_example in padding_examples.items():
+      size = sizes[bucket] if isinstance(sizes, Sequence) else sizes
+      batch, pad = _abstract_batch_and_padding(
+          dataset, size, sharding, padding_example if is_map else None
+      )
+      logging.info(
+          "AOT-compiling grad_accum for bucket %d (minibatch_size=%d).",
+          bucket,
+          size,
+      )
+      compiled[bucket] = trainer.grad_accum.lower(
+          trainer, state, accum, batch, pad, 0
+      ).compile()
+  return compiled

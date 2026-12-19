@@ -394,6 +394,7 @@ class ExperimentalDPTrainerTest(parameterized.TestCase):
       dict(testcase_name='dp_grain', num_replicas=2, use_grain=True),
       dict(testcase_name='mp_grain', num_model=2, use_grain=True),
       dict(testcase_name='mp_no_param_specs', num_model=2, param_specs=False),
+      dict(testcase_name='mp_precompile', num_model=2, precompile=True),
   )
   def test_fit_sharded_mesh(
       self,
@@ -403,6 +404,7 @@ class ExperimentalDPTrainerTest(parameterized.TestCase):
       use_grain=False,
       use_zero=False,
       param_specs=True,
+      precompile=False,
   ):
     devices = np.array(jax.devices()[: num_replicas * num_model]).reshape(
         (num_replicas, num_model)
@@ -444,7 +446,9 @@ class ExperimentalDPTrainerTest(parameterized.TestCase):
           optimizer=opt,
           minibatch_size=4,
       )
-      state = trainer.fit(dataset, trainer.init(params, rng=0))
+      state = trainer.fit(
+          dataset, trainer.init(params, rng=0), precompile=precompile
+      )
 
     self.assertEqual(int(state.step), 2)
     self.assertEqual(state.params.sharding.mesh, mesh)
@@ -904,8 +908,20 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
   @parameterized.named_parameters(
       dict(testcase_name='dp_grain_var', num_replicas=2),
       dict(testcase_name='mp_grain_var', num_model=2),
+      dict(
+          testcase_name='dp_grain_var_precompile',
+          num_replicas=2,
+          precompile=True,
+      ),
+      dict(
+          testcase_name='mp_grain_var_precompile',
+          num_model=2,
+          precompile=True,
+      ),
   )
-  def test_bucketed_fit_sharded_mesh(self, num_replicas=1, num_model=1):
+  def test_bucketed_fit_sharded_mesh(
+      self, num_replicas=1, num_model=1, precompile=False
+  ):
     devices = np.array(jax.devices()[: num_replicas * num_model]).reshape(
         (num_replicas, num_model)
     )
@@ -928,7 +944,7 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
           config=_bucket_config(iterations=2, strategy=(1.0, 0.5)),
           performance_flags=flags,
           loss_fn=_masked_seq_loss,
-          optimizer=optax.adamw(0.01),
+          optimizer=_SCALED_ADAM,
           minibatch_size=(4, 2),
       )
       state = trainer.fit(
@@ -938,6 +954,7 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
               (step, aux.values.shape)
           ),
           bucket_ids=bucket_ids,
+          precompile=precompile,
       )
 
     self.assertEqual(int(state.step), 2)
@@ -1389,6 +1406,128 @@ class ExperimentalDPTrainerBucketedTest(parameterized.TestCase):
           bucket_fn=lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens'])),
       )
     np.testing.assert_allclose(actual.params, expected.params, rtol=1e-5)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='unbucketed', dataset_kind='pytree', bucketed=False),
+      dict(testcase_name='pytree', dataset_kind='pytree'),
+      dict(
+          testcase_name='pytree_with_bucket_examples',
+          dataset_kind='pytree',
+          bucket_examples=_BUCKET_SPECS,
+      ),
+      dict(testcase_name='grain_var', dataset_kind='grain_var'),
+      dict(
+          testcase_name='scalar_mb_absent_buckets',
+          dataset_kind='grain_var',
+          minibatch_size=2,
+          bucket_id_map=(1, 3),
+      ),
+      dict(
+          testcase_name='bucket_fn_with_bucket_examples',
+          dataset_kind='grain_var',
+          use_bucket_fn=True,
+          bucket_examples=_BUCKET_SPECS,
+      ),
+      # Record 0 is long, so only the long bucket is known before step 0.
+      dict(
+          testcase_name='bucket_fn_without_bucket_examples',
+          dataset_kind='grain_var',
+          use_bucket_fn=True,
+          jit_lengths=(2,),
+      ),
+  )
+  def test_precompile_matches_jit_and_reuses_executables(
+      self,
+      dataset_kind,
+      bucketed=True,
+      minibatch_size=None,
+      bucket_id_map=None,
+      use_bucket_fn=False,
+      bucket_examples=None,
+      jit_lengths=(),
+  ):
+    dataset, _, bucket_ids = _make_bucketed_dataset(dataset_kind)
+    if bucket_id_map is not None:
+      bucket_ids = np.asarray(bucket_id_map, dtype=np.int32)[bucket_ids]
+    if minibatch_size is None:
+      minibatch_size = (4, 2) if bucketed else 4
+    if use_bucket_fn:
+      bucketing = {
+          'bucket_fn': lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens']))
+      }
+    else:
+      bucketing = {'bucket_ids': bucket_ids if bucketed else None}
+    params = jnp.array([2.0], dtype=jnp.float32)
+
+    def fit(precompile):
+      trainer = exp_training.DPTrainer(
+          config=_bucket_config(iterations=3),
+          loss_fn=_masked_stochastic_loss,
+          optimizer=optax.sgd(0.05),
+          minibatch_size=minibatch_size,
+          bucket_examples=bucket_examples,
+      )
+      return trainer.fit(
+          dataset,
+          trainer.init(params, rng=3),
+          precompile=precompile,
+          **bucketing,
+      )
+
+    expected = fit(precompile=False)
+    jit_grad_accum = exp_training.DPTrainer.grad_accum
+    jit_lengths_seen = set()
+
+    def spy(trainer, state, accum, minibatch, *args):
+      jit_lengths_seen.add(minibatch['tokens'].shape[1])
+      return jit_grad_accum(trainer, state, accum, minibatch, *args)
+
+    spy.lower = jit_grad_accum.lower
+    with mock.patch.object(exp_training.DPTrainer, 'grad_accum', spy):
+      state = fit(precompile=True)
+
+    np.testing.assert_allclose(state.params, expected.params)
+    # The loop runs the jitted method only for buckets unknown before step 0.
+    self.assertEqual(jit_lengths_seen, set(jit_lengths))
+
+  @parameterized.named_parameters(
+      dict(testcase_name='bucket_ids'),
+      dict(testcase_name='bucket_fn_with_bucket_examples', use_bucket_fn=True),
+  )
+  def test_precompile_compiles_unsampled_buckets_upfront(
+      self, use_bucket_fn=False
+  ):
+    traced_shapes = []
+
+    def counting_loss(params, batch, prng):
+      traced_shapes.append(batch['tokens'].shape)
+      return _masked_seq_loss(params, batch, prng)
+
+    dataset, _, bucket_ids = _make_bucketed_dataset('grain_var')
+    plan = dataclasses.replace(
+        _bucket_config(iterations=1).make(),
+        batch_selection_strategy=batch_selection.CyclicPoissonSampling(0.0, 1),
+    )
+    trainer = exp_training.DPTrainer(
+        config=_FixedPlanConfig(plan),
+        loss_fn=counting_loss,
+        optimizer=optax.sgd(0.05),
+        minibatch_size=(4, 2),
+        bucket_examples=_BUCKET_SPECS if use_bucket_fn else None,
+    )
+    if use_bucket_fn:
+      bucketing = {
+          'bucket_fn': lambda ex: _BUCKET_LENGTHS.index(len(ex['tokens']))
+      }
+    else:
+      bucketing = {'bucket_ids': bucket_ids}
+    trainer.fit(
+        dataset,
+        trainer.init(jnp.array([2.0]), rng=0),
+        precompile=True,
+        **bucketing,
+    )
+    self.assertCountEqual(traced_shapes, [(1, 2), (1, 5)])
 
 
 if __name__ == '__main__':
