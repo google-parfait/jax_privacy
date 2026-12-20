@@ -13,3 +13,5 @@
 # limitations under the License.
 
 """Experimental JAX Privacy APIs and Implementations."""
+
+from . import prism
