@@ -598,6 +598,166 @@ class BatchPaddingTest(parameterized.TestCase):
     if num_examples > 0:
       self.assertEqual(dtype.type(-1) % num_examples, num_examples - 1)
 
+  def test_composite_batch_selection_forced_canaries(self):
+    # Sub-epoch balls-in-bins (p = 10/40 = 0.25) for real data + forced once
+    # (p = 1.0) for 20 canaries.
+    n_real, n_canaries, iterations, epoch_length = 400, 20, 10, 40
+    strategy = batch_selection.CompositeBatchSelection(
+        strategies=(
+            batch_selection.BallsInBinsSampling(iterations, epoch_length),
+            batch_selection.BallsInBinsSampling(iterations, iterations),
+        ),
+        group_sizes=(None, n_canaries),
+    )
+    batches = list(strategy.batch_iterator(n_real + n_canaries, rng=0))
+    self.assertLen(batches, iterations)
+    _check_element_range(batches, n_real + n_canaries)
+    _check_signed_indices(batches)
+    for batch in batches:
+      self.assertEqual(len(batch), len(set(batch.tolist())))
+
+    counts = np.bincount(np.concatenate(batches), minlength=n_real + n_canaries)
+    # Every real example participates at most once; mean is close to 10 / 40.
+    self.assertTrue(np.all(counts[:n_real] <= 1))
+    self.assertAlmostEqual(
+        np.mean(counts[:n_real]), iterations / epoch_length, delta=0.06
+    )
+    # Every forced canary participates exactly once.
+    np.testing.assert_array_equal(counts[n_real:], 1)
+
+  def test_composite_batch_selection_fixed_and_inferred_equivalence(self):
+    s0 = batch_selection.CyclicPoissonSampling(0.2, iterations=8)
+    s1 = batch_selection.BallsInBinsSampling(iterations=8, cycle_length=8)
+    s2 = batch_selection.FixedBatchSampling(batch_size=3, iterations=8)
+    sizes = (30, 12, 10)
+
+    fixed_strategy = batch_selection.CompositeBatchSelection(
+        (s0, s1, s2), group_sizes=sizes
+    )
+    inferred_first = batch_selection.CompositeBatchSelection(
+        (s0, s1, s2), group_sizes=(None, 12, 10)
+    )
+    inferred_middle = batch_selection.CompositeBatchSelection(
+        (s0, s1, s2), group_sizes=(30, None, 10)
+    )
+
+    batches_fixed = list(fixed_strategy.batch_iterator(sum(sizes), rng=7))
+    batches_first = list(inferred_first.batch_iterator(sum(sizes), rng=7))
+    batches_middle = list(inferred_middle.batch_iterator(sum(sizes), rng=7))
+    for b_fix, b_first, b_mid in zip(
+        batches_fixed, batches_first, batches_middle, strict=True
+    ):
+      np.testing.assert_array_equal(b_fix, b_first)
+      np.testing.assert_array_equal(b_fix, b_mid)
+
+  def test_composite_batch_selection_independent_group_rngs(self):
+    # Changing the second group's size must not alter the first group's batches.
+    s_real = batch_selection.BallsInBinsSampling(iterations=6, cycle_length=12)
+    s_can = batch_selection.BallsInBinsSampling(iterations=6, cycle_length=6)
+    n_real = 50
+    b_small = list(
+        batch_selection.CompositeBatchSelection(
+            (s_real, s_can), group_sizes=(None, 5)
+        ).batch_iterator(n_real + 5, rng=42)
+    )
+    b_large = list(
+        batch_selection.CompositeBatchSelection(
+            (s_real, s_can), group_sizes=(None, 25)
+        ).batch_iterator(n_real + 25, rng=42)
+    )
+    for batch_a, batch_b in zip(b_small, b_large, strict=True):
+      np.testing.assert_array_equal(
+          batch_a[batch_a < n_real], batch_b[batch_b < n_real]
+      )
+
+  def test_composite_batch_selection_dtype_promotion_and_empty_batches(self):
+    # Each group fits in int8 (< 127), but combined total (150) requires int16.
+    s0 = batch_selection.BallsInBinsSampling(iterations=4, cycle_length=4)
+    s1 = batch_selection.BallsInBinsSampling(iterations=4, cycle_length=4)
+    strategy = batch_selection.CompositeBatchSelection(
+        (s0, s1), group_sizes=(None, 50)
+    )
+    batches = list(strategy.batch_iterator(150, rng=0))
+    for batch in batches:
+      self.assertEqual(batch.dtype, np.int16)
+    np.testing.assert_array_equal(
+        np.sort(np.concatenate(batches)), np.arange(150, dtype=np.int16)
+    )
+
+    # All-empty batches still yield empty signed arrays of the right length.
+    empty_s = batch_selection.CyclicPoissonSampling(0.0, iterations=3)
+    empty_composite = batch_selection.CompositeBatchSelection(
+        (empty_s, empty_s), group_sizes=(None, 5)
+    )
+    empty_batches = list(empty_composite.batch_iterator(10, rng=0))
+    self.assertLen(empty_batches, 3)
+    _check_signed_indices(empty_batches)
+    for batch in empty_batches:
+      self.assertEmpty(batch)
+
+  @parameterized.named_parameters(
+      ('empty_strategies', (), (), 'non-empty'),
+      (
+          'mismatched_iterations',
+          (
+              batch_selection.BallsInBinsSampling(4, 4),
+              batch_selection.BallsInBinsSampling(5, 5),
+          ),
+          (None, 2),
+          'same iterations',
+      ),
+      (
+          'mismatched_group_sizes_len',
+          (batch_selection.BallsInBinsSampling(4, 4),),
+          (None, 2),
+          'length 1',
+      ),
+      (
+          'multiple_none_group_sizes',
+          (
+              batch_selection.BallsInBinsSampling(4, 4),
+              batch_selection.BallsInBinsSampling(4, 4),
+          ),
+          (None, None),
+          'At most one entry',
+      ),
+      (
+          'zero_group_size',
+          (batch_selection.BallsInBinsSampling(4, 4),),
+          (0,),
+          '> 0',
+      ),
+      (
+          'negative_group_size',
+          (batch_selection.BallsInBinsSampling(4, 4),),
+          (-1,),
+          '> 0',
+      ),
+  )
+  def test_composite_batch_selection_invalid_init_raises(
+      self, strategies, group_sizes, error_regex
+  ):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      batch_selection.CompositeBatchSelection(strategies, group_sizes)
+
+  def test_composite_batch_selection_invalid_num_examples_raises(self):
+    s = batch_selection.BallsInBinsSampling(4, 4)
+    inferred = batch_selection.CompositeBatchSelection(
+        (s, s), group_sizes=(None, 10)
+    )
+    with self.assertRaisesRegex(ValueError, '> 0'):
+      list(inferred.batch_iterator(0, rng=0))
+    with self.assertRaisesRegex(ValueError, 'greater than sum'):
+      list(inferred.batch_iterator(5, rng=0))
+    with self.assertRaisesRegex(ValueError, 'greater than sum'):
+      list(inferred.batch_iterator(10, rng=0))
+
+    fixed = batch_selection.CompositeBatchSelection((s, s), group_sizes=(4, 6))
+    with self.assertRaisesRegex(ValueError, '> 0'):
+      list(fixed.batch_iterator(0, rng=0))
+    with self.assertRaisesRegex(ValueError, 'does not match expected 10'):
+      list(fixed.batch_iterator(12, rng=0))
+
 
 if __name__ == '__main__':
   absltest.main()

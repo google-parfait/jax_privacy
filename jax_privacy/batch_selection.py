@@ -76,11 +76,11 @@ Design Note (public vs. non-public information):
 """
 
 import abc
+from collections.abc import Iterator, Sequence
 import dataclasses
 import enum
 import itertools
 import math
-from typing import Iterator
 
 from absl import logging
 import numpy as np
@@ -95,6 +95,7 @@ __all__ = [
     'BatchSelectionStrategy',
     'BallsInBinsSampling',
     'BMinSepSampling',
+    'CompositeBatchSelection',
     'CyclicPoissonSampling',
     'FixedBatchSampling',
     'MinSepRandomAllocation',
@@ -753,6 +754,123 @@ class MinSepRandomAllocation(BatchSelectionStrategy):
     starts = np.cumsum(parts, axis=1) + np.arange(k) * b
     rotation = rng.integers(t, size=(num_examples, 1))
     return (starts + rotation) % t
+
+
+@dataclasses.dataclass(frozen=True)
+class CompositeBatchSelection(BatchSelectionStrategy):
+  """Combines multiple batch selection strategies over disjoint index groups.
+
+  This is useful when different subsets of a dataset should be sampled at
+  different rates, for example sampling private training data with sub-epoch
+  balls-in-bins while forcing public auditing canaries to participate once.
+
+  Example Usage:
+    >>> s_data = BallsInBinsSampling(iterations=4, cycle_length=4)
+    >>> s_canaries = BallsInBinsSampling(iterations=4, cycle_length=2)
+    >>> strategy = CompositeBatchSelection(
+    ...     strategies=(s_data, s_canaries), group_sizes=(None, 2)
+    ... )
+    >>> # Indices 0..7 use s_data (1x); indices 8..9 use s_canaries (2x).
+    >>> print(*strategy.batch_iterator(10, rng=0), sep=' ')
+    [4 6 2 7 9] [5 8] [3 0 9] [1 8]
+
+  Formal guarantees of the ``batch_iterator``:
+    - Each group ``g`` receives contiguous indices in
+      ``[offset_g, offset_g + size_g)`` and is sampled independently by
+      ``strategies[g]`` using an independent RNG spawned from ``rng``.
+    - Each yielded batch is the concatenation of the shifted per-group batches
+      for that iteration, with a signed integer dtype fitting the total size.
+
+  Attributes:
+    strategies: Non-empty sequence of
+      :class:`~jax_privacy.batch_selection.BatchSelectionStrategy` instances,
+      one per contiguous index group. All strategies must yield the same number
+      of iterations.
+    group_sizes: Sequence of positive public group sizes matching
+      ``strategies``. At most one entry may be ``None``, indicating that group
+      receives all remaining examples (``num_examples - sum(fixed_sizes)``) when
+      ``batch_iterator`` is called.
+  """
+
+  strategies: Sequence[BatchSelectionStrategy]
+  group_sizes: Sequence[int | None]
+
+  def __post_init__(self):
+    strategies = tuple(self.strategies)
+    _validate.non_empty(strategies=strategies)
+    object.__setattr__(self, 'strategies', strategies)
+
+    iterations_set = {
+        getattr(s, 'iterations') for s in strategies if hasattr(s, 'iterations')
+    }
+    if len(iterations_set) > 1:
+      raise ValueError(
+          'All strategies must have the same iterations, got '
+          f'{sorted(iterations_set)}.'
+      )
+
+    group_sizes = tuple(self.group_sizes)
+    if len(group_sizes) != len(strategies):
+      raise ValueError(
+          f'Expected group_sizes to have length {len(strategies)}, '
+          f'got {len(group_sizes)}.'
+      )
+    num_none = sum(s is None for s in group_sizes)
+    if num_none > 1:
+      raise ValueError(
+          f'At most one entry in group_sizes may be None, got {num_none}.'
+      )
+    for i, size in enumerate(group_sizes):
+      if size is not None:
+        _validate.is_int(**{f'group_sizes[{i}]': size})
+        _validate.positive(**{f'group_sizes[{i}]': size})
+    object.__setattr__(self, 'group_sizes', group_sizes)
+
+  @property
+  def iterations(self) -> int:
+    """Returns the number of iterations shared by the component strategies."""
+    return getattr(self.strategies[0], 'iterations')
+
+  def _resolve_group_sizes(self, num_examples: int) -> tuple[int, ...]:
+    """Resolves per-group example counts from total ``num_examples``."""
+    _validate.is_int(num_examples=num_examples)
+    total = int(num_examples)
+    _validate.positive(num_examples=total)
+    fixed_total = sum(s for s in self.group_sizes if s is not None)
+    if None in self.group_sizes:
+      remainder = total - fixed_total
+      if remainder <= 0:
+        raise ValueError(
+            f'num_examples={total} must be greater than sum of fixed '
+            f'group_sizes={fixed_total}.'
+        )
+      return tuple(remainder if s is None else s for s in self.group_sizes)
+    _validate.equal(fixed_total, num_examples=total)
+    return tuple(s for s in self.group_sizes if s is not None)
+
+  def batch_iterator(
+      self, num_examples: int, rng: RngType = None
+  ) -> Iterator[np.ndarray]:
+    """Yields 1D batches concatenating shifted indices from each group."""
+    sizes = self._resolve_group_sizes(num_examples)
+    rng = _random.default_rng(rng)
+    dtype = _get_dtype(sum(sizes))
+    child_rngs = rng.spawn(len(self.strategies))
+    iterators = [
+        strategy.batch_iterator(size, rng=child_rng)
+        for strategy, size, child_rng in zip(self.strategies, sizes, child_rngs)
+    ]
+    offsets = list(itertools.accumulate(sizes[:-1], initial=0))
+    for group_batches in zip(*iterators, strict=True):
+      shifted = [
+          batch.astype(dtype, copy=False) + dtype.type(offset)
+          for batch, offset in zip(group_batches, offsets)
+          if batch.size > 0
+      ]
+      if shifted:
+        yield np.concatenate(shifted)
+      else:
+        yield np.empty(0, dtype=dtype)
 
 
 @dataclasses.dataclass(frozen=True)
