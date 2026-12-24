@@ -326,8 +326,9 @@ class BandMFConfig:
     _validate.non_negative(
         iterations=self.iterations,
         l2_clip_norm=self.l2_clip_norm,
-        normalize_by=self.normalize_by,
     )
+    _validate.positive(normalize_by=self.normalize_by)
+    _validate.finite(normalize_by=self.normalize_by)
     if self.rescale_to_unit_norm:
       _validate.finite(
           context='l2_clip_norm must be finite when rescale_to_unit_norm=True.',
