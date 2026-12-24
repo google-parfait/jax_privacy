@@ -16,15 +16,12 @@
 
 A gradient canary is an extra example whose gradient is a fixed direction in
 parameter space, so it is clipped and noised like any other example. This
-follows:
-  Galen Andrew, Peter Kairouz, Sewoong Oh, Alina Oprea, H. Brendan McMahan, &
-  Vinith M. Suriyakumar
-  "One-shot Empirical Privacy Estimation for Federated Learning"
-  ICLR 2024 https://arxiv.org/abs/2302.03098
-and the white-box setting of:
-  Thomas Steinke, Milad Nasr, & Matthew Jagielski
-  "Privacy Auditing with One (1) Training Run"
-  NeurIPS 2023 https://arxiv.org/abs/2305.08846
+follows these references (the second in its white-box setting):
+
+* "One-shot Empirical Privacy Estimation for Federated Learning"
+  `Andrew et al. (2024) <https://arxiv.org/abs/2302.03098>`_
+* "Privacy Auditing with One (1) Training Run"
+  `Steinke et al. (2023) <https://arxiv.org/abs/2305.08846>`_
 """
 
 import jax
