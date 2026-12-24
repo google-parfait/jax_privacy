@@ -58,6 +58,10 @@ class RandomDirectionsTest(parameterized.TestCase):
     np.testing.assert_allclose(x.mean(axis=0), 0.0, atol=0.01)
     np.testing.assert_allclose(x.shape[1] * (x**2).mean(axis=0), 1.0, atol=0.1)
 
+  def test_zero_canaries_raises(self):
+    with self.assertRaises(ValueError):
+      gradient_canaries.random_directions({'w': jnp.zeros(3)}, 0)
+
 
 if __name__ == '__main__':
   absltest.main()

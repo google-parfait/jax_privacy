@@ -24,11 +24,14 @@ follows these references (the second in its white-box setting):
   `Steinke et al. (2023) <https://arxiv.org/abs/2305.08846>`_
 """
 
+from __future__ import annotations
+
 import jax
 import numpy as np
 import optax
 
 from .. import _random
+from .. import _validate
 
 
 def random_directions(
@@ -69,6 +72,7 @@ def random_directions(
     A tuple ``(in_canaries, out_canaries)`` of PyTrees with the structure of
     ``params`` and a leading canary axis.
   """
+  _validate.positive(num_canaries=num_canaries)
   rng = _random.default_rng(rng)
   keys = jax.random.split(_random.default_prng_key(rng), num_canaries)
 
