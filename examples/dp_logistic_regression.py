@@ -161,7 +161,7 @@ def main(_):
     batch = train_features[idx], train_labels[idx]
 
     params, noise_state, opt_state = update_fn(
-        params, batch, is_padding_example, noise_state, opt_state
+        params, batch, is_padding_example, noise_state, opt_state  # pyrefly: ignore[bad-argument-type]
     )
 
     if step > 0 and step % 20 == 0:

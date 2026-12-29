@@ -308,7 +308,7 @@ def main(argv: Sequence[str]) -> None:
     model_params, opt_state, loss, noise_state = dp_train_step(
         model_params,
         (batch_x, batch_y),
-        is_padding_example,
+        is_padding_example,  # pyrefly: ignore[bad-argument-type]
         noise_state,
         opt_state,
     )
