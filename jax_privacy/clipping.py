@@ -317,8 +317,8 @@ def _adjusted_clip_norm(
   rounded to the nearest integer, each coordinate changes by at most 0.5.
   This can increase the L2 norm by at most ``sqrt(num_params) * 0.5`` (in
   integer units), or equivalently ``sqrt(num_params) * l2_clip_norm /
-  grid_scale / 2`` in the original units. We return a tighter clip norm so
-  that after rounding, the integer L2 norm is at most ``grid_scale``.
+  grid_scale / 2`` in the original units. This allowance covers rounding to
+  integers and assumes exact arithmetic for the preceding clip and scale.
 
   Args:
     l2_clip_norm: The desired post-rounding L2 norm bound (in original units).
@@ -360,7 +360,9 @@ def clip_and_round_to_grid(
     3. Scales the gradient by ``grid_scale / l2_clip_norm``.
     4. Rounds each coordinate to the nearest integer.
 
-  After rounding, the integer vector has L2 norm at most ``grid_scale``.
+  If clipping and scaling are exact, the integer L2 norm is at most
+  ``grid_scale``. Floating-point error in those steps can make the norm
+  exceed this bound, for example with ``float32`` gradients on a fine grid.
 
   This function is designed to be used with :func:`jax.vmap` to process a batch
   of per-example gradients.
@@ -574,9 +576,10 @@ def clipped_fun(
       to an integer grid after clipping.  Specifically, each clipped output is
       multiplied by ``grid_scale / l2_clip_norm``, rounded to the nearest
       integer, and cast to ``jnp.int64``.  The clipping norm is tightened
-      automatically so that the integer L2 norm of each rounded output is at
-      most ``grid_scale``.  This option is designed for use with the discrete
-      Gaussian mechanism.  Incompatible with ``rescale_to_unit_norm=True`` and
+      to allow for rounding to integers. Floating-point clipping and scaling
+      can produce an integer L2 norm above ``grid_scale``. See
+      :func:`clip_and_round_to_grid`. This option supports the discrete Gaussian
+      mechanism. Incompatible with ``rescale_to_unit_norm=True`` and
       ``normalize_by != 1.0``.  When set, ``dtype`` is ignored (output is always
       ``jnp.int64``).
     slack: Optional number of SlaClip slack coordinates. Must be a positive
@@ -906,9 +909,10 @@ def clipped_grad(
       an integer grid after clipping.  Specifically, each clipped grad is
       multiplied by ``grid_scale / l2_clip_norm``, rounded to the nearest
       integer, and cast to ``jnp.int64``.  The clipping norm is tightened
-      automatically so that the integer L2 norm of each rounded output is at
-      most ``grid_scale``.  This option is designed for use with the discrete
-      Gaussian mechanism.  Incompatible with ``rescale_to_unit_norm=True`` and
+      to allow for rounding to integers. Floating-point clipping and scaling
+      can produce an integer L2 norm above ``grid_scale``. See
+      :func:`clip_and_round_to_grid`. This option supports the discrete Gaussian
+      mechanism. Incompatible with ``rescale_to_unit_norm=True`` and
       ``normalize_by != 1.0``.  When set, ``dtype`` is ignored (output is always
       ``jnp.int64``).
     slack: Optional number of SlaClip slack coordinates. Must be a positive
