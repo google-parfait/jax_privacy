@@ -363,6 +363,50 @@ class BatchSelectionTest(parameterized.TestCase):
     with self.assertRaises(ValueError):
       batch_selection.RandomAllocationSampling(**(defaults | kwargs))
 
+  @parameterized.parameters(
+      {'min_sep': 1, 'warm_start': True, 'truncated_batch_size': None},
+      {'min_sep': 3, 'warm_start': True, 'truncated_batch_size': None},
+      {'min_sep': 4, 'warm_start': False, 'truncated_batch_size': None},
+      {'min_sep': 3, 'warm_start': True, 'truncated_batch_size': 10},
+  )
+  def test_b_min_sep_matches_reference(
+      self, min_sep, warm_start, truncated_batch_size
+  ):
+    """Checks batches against a direct set-difference-over-history version."""
+    n, p, iterations = 200, 0.2, 30
+    strategy = batch_selection.BMinSepSampling(
+        p, iterations, min_sep, warm_start, truncated_batch_size
+    )
+
+    def reference(rng):
+      if warm_start and min_sep > 1:
+        size = rng.binomial(n, (min_sep - 1) * p / (1 + (min_sep - 1) * p))
+        concatenated = rng.choice(n, size=size, replace=False)
+        partition = batch_selection._independent_partition(
+            size, min_sep - 1, rng, np.int64
+        )
+        history = [concatenated[idx] for idx in partition]
+      else:
+        history = []
+      for _ in range(iterations):
+        sample = rng.choice(n, size=rng.binomial(n, p), replace=False)
+        for previous in history:
+          sample = np.setdiff1d(sample, previous, assume_unique=True)
+        history.append(sample)
+        if truncated_batch_size is not None:
+          sample = rng.choice(
+              sample, size=min(sample.size, truncated_batch_size), replace=False
+          )
+        if len(history) >= min_sep:
+          history.pop(0)
+        yield sample
+
+    actual = list(strategy.batch_iterator(n, rng=np.random.default_rng(0)))
+    expected = list(reference(np.random.default_rng(0)))
+    self.assertLen(actual, iterations)
+    for a, e in zip(actual, expected, strict=True):
+      np.testing.assert_array_equal(a, e)
+
   def test_min_sep_random_allocation_cyclic_wrap_around(self):
     """random_rotation=True also enforces min_sep across the t -> 0 boundary."""
     min_sep = 4
