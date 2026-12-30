@@ -52,5 +52,6 @@ Experimental Modules
   :nosignatures:
 
   experimental.compilation_utils
+  experimental.gradient_canaries
   experimental.monte_carlo
 
