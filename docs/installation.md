@@ -20,7 +20,7 @@ instructions to install [JAX](https://github.com/jax-ml/jax#installation).
 
 ## Recommended: Install from PyPI
 
-We recommend installing the latest published release from PyPI:
+We recommend installing the latest published release from PyPI (currently 2.5.0):
 
 ```bash
 pip install jax-privacy
