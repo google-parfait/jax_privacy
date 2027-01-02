@@ -210,6 +210,14 @@ def materialize_lower_triangular(
   return jax.scipy.linalg.toeplitz(coef, r=jnp.zeros_like(coef))
 
 
+# Jitted so that repeated calls with the same shapes reuse one compiled scan.
+# Otherwise the StreamingMatrix product below builds a new scan function (and
+# so re-traces and re-compiles it) on every eager call.
+@jax.jit
+def _solve_banded(coef: jax.Array, rhs: jax.Array) -> jax.Array:
+  return inverse_as_streaming_matrix(coef) @ rhs
+
+
 def solve_banded(coef: jax.Array, rhs: jax.Array) -> jax.Array:
   # pylint: disable=line-too-long
   r"""Solve the linear system :math:`T_{\text{coef}} x = \text{rhs}` for :math:`x` for Toeplitz matrix :math:`T`.
@@ -242,7 +250,7 @@ def solve_banded(coef: jax.Array, rhs: jax.Array) -> jax.Array:
   Returns:
     The solution to the linear system Toeplitz(coef, n) x = rhs.
   """
-  return inverse_as_streaming_matrix(coef) @ rhs
+  return _solve_banded(jnp.asarray(coef), jnp.asarray(rhs))
 
 
 def multiply(
