@@ -454,7 +454,16 @@ def delta_from_epsilon_and_samples(
   else:
     other_event = _convert_to_accountant(other_event)
     # TODO: Cite an external derivation for this formula.
-    estimands = [other_event.get_delta(epsilon - s) for s in privacy_loss]
+    # PLDAccountant.get_delta also accepts an array of epsilons, which is far
+    # faster than one call per sample, but requires them in ascending order. It
+    # returns the scalar 1 if the accountant contains a non-DP event.
+    epsilons = epsilon - privacy_loss
+    order = np.argsort(epsilons, kind='stable')
+    sorted_deltas = np.broadcast_to(
+        other_event.get_delta(epsilons[order]), epsilons.shape
+    )
+    estimands = np.empty_like(sorted_deltas)
+    estimands[order] = sorted_deltas
   return float(np.average(estimands, weights=samples.counts))
 
 
