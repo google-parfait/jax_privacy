@@ -28,6 +28,7 @@ from jax_privacy.matrix_factorization import dense
 from jax_privacy.matrix_factorization import sensitivity
 from jax_privacy.matrix_factorization import toeplitz
 import numpy as np
+import scipy.linalg
 
 # Note: Some of these tests fail quite badly without this line:
 jax.config.update('jax_enable_x64', True)
@@ -159,6 +160,26 @@ class ToeplitzTest(parameterized.TestCase):
         expected,
         atol=1e-6,
     )
+
+  @parameterized.parameters(1, 2, 7, 40)
+  def test_banded_inverse_square_root_noising_coefs_matches_dense_sqrtm(
+      self, num_bands
+  ):
+    workload_coef = np.cumsum(0.9 ** np.arange(num_bands))
+    workload = scipy.linalg.toeplitz(workload_coef, np.zeros(num_bands))
+    expected = np.linalg.inv(scipy.linalg.sqrtm(workload))[:, 0]
+
+    actual = toeplitz.banded_inverse_square_root_noising_coefs(
+        num_bands, workload_coef=jnp.asarray(workload_coef, jnp.float32)
+    )
+    jitted = jax.jit(
+        lambda w: toeplitz.banded_inverse_square_root_noising_coefs(
+            num_bands, workload_coef=w
+        )
+    )(jnp.asarray(workload_coef, jnp.float32))
+
+    np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-5)
+    np.testing.assert_allclose(jitted, actual, rtol=1e-5, atol=1e-6)
 
   @parameterized.named_parameters((f'{k=}', k) for k in [1, 2, 4, 8, 16])
   def test_banded_inverse_sensitivity_squared_matches_toeplitz(
