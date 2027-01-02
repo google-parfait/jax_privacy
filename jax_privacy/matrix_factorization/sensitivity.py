@@ -70,6 +70,48 @@ def minsep_true_max_participations(
     return min(max_participations, max_part_ub)
 
 
+# Above this many participations, max_participation_for_linear_fn runs the
+# dynamic program in a compiled loop rather than a Python loop. The Python loop
+# is faster for fewer participations, but dispatches (eagerly) or unrolls (under
+# jit) one step per participation: seconds eagerly and minutes to compile when
+# there are thousands.
+_MAX_UNROLLED_PARTICIPATIONS = 256
+
+
+def _dp_step(x: jnp.ndarray, f: jnp.ndarray, min_sep: int) -> jnp.ndarray:
+  """One round of the dynamic program in max_participation_for_linear_fn."""
+  # Update so f[i] reflects selecting x[i] plus optimally choosing
+  # at most k-1 additional values to the right of i:
+  f = f.at[:-min_sep].set(x + f[min_sep:])
+  # Accumulate max right-to-left: instead of choosing i, we can
+  # always elect to choose some value > i.
+  return jax.lax.cummax(f, reverse=True)
+
+
+def _max_participation_unrolled(
+    x: jnp.ndarray, min_sep: int, max_participations: int
+) -> jnp.ndarray:
+  """Runs the dynamic program with a Python loop (best when batched/vmapped)."""
+  # Below is an equivalent vectorized implementation, where f = F[:, k].
+  # Entries in f after f[n-1] will always be zero, so this is for convenience:
+  f = jnp.zeros(len(x) + min_sep)
+  for _ in range(max_participations):
+    f = _dp_step(x, f, min_sep)
+  return f[0]
+
+
+@functools.partial(jax.jit, static_argnames=('min_sep', 'max_participations'))
+def _max_participation_with_loop(
+    x: jnp.ndarray, min_sep: int, max_participations: int
+) -> jnp.ndarray:
+  """Runs the dynamic program in a jitted lax loop."""
+  f = jnp.zeros(x.shape[0] + min_sep)
+  f = jax.lax.fori_loop(
+      0, max_participations, lambda _, f: _dp_step(x, f, min_sep), f
+  )
+  return f[0]
+
+
 def max_participation_for_linear_fn(
     x: jnp.ndarray, min_sep: int = 1, max_participations: int | None = None
 ) -> jnp.ndarray:
@@ -110,17 +152,9 @@ def max_participation_for_linear_fn(
       n, min_sep, max_participations
   )
 
-  # Below is an equivalent vectorized implementation, where f = F[:, k].
-  # Entries in f after f[n-1] will always be zero, so this is for convenience:
-  f = jnp.zeros(n + min_sep)
-  for _ in range(max_participations):
-    # Update so f[i] reflects selecting x[i] plus optimally choosing
-    # at most k-1 additional values to the right of i:
-    f = f.at[:-min_sep].set(x + f[min_sep:])
-    # Accumulate max right-to-left: instead of choosing i, we can
-    # always elect to choose some value > i.
-    f = jax.lax.cummax(f, reverse=True)
-  return f[0]
+  if max_participations > _MAX_UNROLLED_PARTICIPATIONS:
+    return _max_participation_with_loop(x, int(min_sep), max_participations)
+  return _max_participation_unrolled(x, min_sep, max_participations)
 
 
 def banded_lower_triangular_mask(n: int, num_bands: int) -> jnp.ndarray:
@@ -178,9 +212,13 @@ def get_min_sep_sensitivity_upper_bound_for_X(
     The L2 sensitivity of :math:`C` satisfying :math:`C^T C = X`.
   """
   checks.check(X=X)
+  # The Python loop is faster than a lax loop when vmapped over all rows.
+  max_participations = minsep_true_max_participations(
+      X.shape[0], min_sep, max_participations
+  )
   row_max = jax.vmap(
       functools.partial(
-          max_participation_for_linear_fn,
+          _max_participation_unrolled,
           min_sep=min_sep,
           max_participations=max_participations,
       )
