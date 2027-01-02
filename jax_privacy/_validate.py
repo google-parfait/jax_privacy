@@ -256,9 +256,28 @@ def unique_edge_pairs(example_ids, user_ids):
   ndim(1, example_ids=example_ids, user_ids=user_ids)
   same_shape(example_ids=example_ids, user_ids=user_ids)
   non_empty(example_ids=example_ids)
-  pairs = np.stack([example_ids, user_ids], axis=1)
-  if len(np.unique(pairs, axis=0)) < len(pairs):
+  if _has_duplicate_pairs(example_ids, user_ids):
     raise ValueError('Duplicate (example, user) id pairs are not allowed.')
+
+
+def _has_duplicate_pairs(first: np.ndarray, second: np.ndarray) -> bool:
+  """Returns whether any (first[i], second[i]) pair appears more than once."""
+  # (uint64 values may not fit in int64, so they take the generic path.)
+  integers = all(
+      np.issubdtype(x.dtype, np.integer) and x.dtype != np.uint64
+      for x in (first, second)
+  )
+  if integers:
+    first_lo, second_lo = int(first.min()), int(second.min())
+    second_span = int(second.max()) - second_lo + 1
+    if (int(first.max()) - first_lo + 1) * second_span < 2**63:
+      # Encode each pair as one integer, so that a single 1D sort suffices.
+      keys = (first.astype(np.int64) - first_lo) * second_span
+      keys += second.astype(np.int64) - second_lo
+      keys.sort()
+      return bool(np.any(keys[1:] == keys[:-1]))
+  pairs = np.stack([first, second], axis=1)
+  return len(np.unique(pairs, axis=0)) < len(pairs)
 
 
 def x64_enabled():
