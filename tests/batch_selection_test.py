@@ -15,6 +15,7 @@
 import collections
 import itertools
 import math
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -380,6 +381,30 @@ class BatchSelectionTest(parameterized.TestCase):
     )
     sizes = [len(b) / n for b in strategy.batch_iterator(n, rng=0)]
     np.testing.assert_allclose(sizes, k / t, atol=0.02)
+
+  @parameterized.parameters(1, 7, 100, 1 << 22)
+  def test_random_compositions_independent_of_chunk_size(self, chunk_elements):
+    """Chunking bounds memory without changing the compositions drawn."""
+    num_examples, total, num_parts = 50, 20, 4
+    expected = batch_selection._random_compositions(
+        np.random.default_rng(0), num_examples, total, num_parts
+    )
+    with mock.patch.object(
+        batch_selection, '_COMPOSITION_CHUNK_ELEMENTS', chunk_elements
+    ):
+      actual = batch_selection._random_compositions(
+          np.random.default_rng(0), num_examples, total, num_parts
+      )
+    np.testing.assert_array_equal(actual, expected)
+    self.assertEqual(actual.shape, (num_examples, num_parts))
+    self.assertGreaterEqual(actual.min(), 0)
+    np.testing.assert_array_equal(actual.sum(axis=1), total)
+
+  def test_random_compositions_single_part(self):
+    actual = batch_selection._random_compositions(
+        np.random.default_rng(0), 5, 3, 1
+    )
+    np.testing.assert_array_equal(actual, np.full((5, 1), 3))
 
   @parameterized.parameters(
       {'total_participations': 0},

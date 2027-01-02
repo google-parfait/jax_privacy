@@ -118,6 +118,11 @@ class PartitionType(enum.Enum):
   """Examples will be shuffled and then split into groups of equal size."""
 
 
+# Upper bound on the number of random keys drawn at once by
+# `_random_compositions` (a few tens of MB), independent of the dataset size.
+_COMPOSITION_CHUNK_ELEMENTS = 1 << 22
+
+
 def _get_dtype(num_examples: int) -> np.dtype:
   """Returns the smallest signed integer dtype that fits ``num_examples``."""
   return np.min_scalar_type(-(num_examples + 1))
@@ -158,11 +163,27 @@ def _random_compositions(
   # stars and bars: pick `num_parts - 1` distinct bar positions in
   # `[0, total + num_parts - 1)` and take the gaps between sorted bars.
   n = total + num_parts - 1
-  perm = rng.random((num_examples, n)).argsort(axis=1)
-  bars = np.sort(perm[:, : num_parts - 1], axis=1)
-  lo = np.full((num_examples, 1), -1)
-  hi = np.full((num_examples, 1), n)
-  return np.diff(np.concatenate([lo, bars, hi], axis=1), axis=1) - 1
+  # Process examples in chunks so the (examples x n) random keys are never
+  # materialized at once. Successive ``rng.random`` calls continue the same
+  # stream, so the result does not depend on the chunk size.
+  chunk = max(1, _COMPOSITION_CHUNK_ELEMENTS // n)
+  num_bars = num_parts - 1
+  compositions = np.empty((num_examples, num_parts), dtype=np.int64)
+  lo = np.full((chunk, 1), -1)
+  hi = np.full((chunk, 1), n)
+  for start in range(0, num_examples, chunk):
+    size = min(chunk, num_examples - start)
+    keys = rng.random((size, n))
+    if num_bars:
+      # The bars are the positions of the `num_bars` smallest keys; only their
+      # sorted order matters, so a partial selection replaces a full argsort.
+      bars = np.argpartition(keys, num_bars - 1, axis=1)[:, :num_bars]
+      bars.sort(axis=1)
+    else:
+      bars = np.empty((size, 0), dtype=np.int64)
+    edges = np.concatenate([lo[:size], bars, hi[:size]], axis=1)
+    compositions[start : start + size] = np.diff(edges, axis=1) - 1
+  return compositions
 
 
 def split_and_pad_global_batch(
@@ -723,14 +744,22 @@ class MinSepRandomAllocation(BatchSelectionStrategy):
     else:
       positions = self._linear_positions(num_examples, rng)
 
+    # Group the (example, step) pairs by step once, instead of scanning all of
+    # ``positions`` at every step. A stable sort keeps each step's examples in
+    # increasing order, and an example never has the same step twice.
+    flat = positions.ravel()
+    order = np.argsort(flat, kind='stable')
+    examples_by_step = np.split(
+        order // positions.shape[1],
+        np.cumsum(np.bincount(flat, minlength=self.iterations))[:-1],
+    )
+
     for step in range(self.iterations):
-      selected = np.any(positions == step, axis=1)
+      selected = examples_by_step[step]
       if self.sampling_prob < 1.0:
         poisson_mask = rng.random(num_examples) < self.sampling_prob
-        kept = selected & poisson_mask
-      else:
-        kept = selected
-      yield np.where(kept)[0].astype(dtype)
+        selected = selected[poisson_mask[selected]]
+      yield selected.astype(dtype)
 
   def _linear_positions(
       self, num_examples: int, rng: np.random.Generator
